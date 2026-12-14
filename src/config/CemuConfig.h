@@ -65,6 +65,16 @@ struct GraphicPackEntry
 	bool enabled = true;
 };
 
+// A remote GamePad is trusted by a per-device token. The token is persisted in
+// settings so a phone only needs to enter the pairing PIN once.
+struct RemoteGamepadDevice
+{
+	std::string device_id;
+	std::string token;
+	std::string name;
+	sint64 last_connected = 0; // Unix timestamp in seconds; zero means never connected.
+};
+
 enum GraphicAPI
 {
 	kOpenGL = 0,
@@ -508,6 +518,8 @@ struct CemuConfig
 		ConfigValue<std::string> host{"127.0.0.1"};
 		ConfigValue<uint16> port{ 26760 };
 	}dsu_client{};
+	std::vector<RemoteGamepadDevice> remote_gamepad_devices;
+	ConfigValue<bool> remote_gamepad_fallback{ true };
 
 	// debug
 	ConfigValueBounds<CrashDump> crash_dump{ CrashDump::Disabled };

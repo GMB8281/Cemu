@@ -283,6 +283,19 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	auto dsuc = input.get("DSUC");
 	dsu_client.host = dsuc.get_attribute("host", dsu_client.host);
 	dsu_client.port = dsuc.get_attribute("port", dsu_client.port);
+	remote_gamepad_fallback = input.get("RemoteGamePadFallback", remote_gamepad_fallback);
+	remote_gamepad_devices.clear();
+	auto remoteGamepad = input.get("RemoteGamePad");
+	for (auto element = remoteGamepad.get("Device"); element.valid(); element = remoteGamepad.get("Device", element))
+	{
+		RemoteGamepadDevice device;
+		device.device_id = element.get_attribute("id", "");
+		device.token = element.get_attribute("token", "");
+		device.name = element.get_attribute("name", "Remote GamePad");
+		device.last_connected = element.get_attribute("lastConnected", sint64{ 0 });
+		if (!device.device_id.empty() && device.token.size() == 32)
+			remote_gamepad_devices.emplace_back(std::move(device));
+	}
 
 	// emulatedusbdevices
 	auto usbdevices = parser.get("EmulatedUsbDevices");
@@ -448,6 +461,16 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 	auto dsuc = input.set("DSUC");
 	dsuc.set_attribute("host", dsu_client.host);
 	dsuc.set_attribute("port", dsu_client.port);
+	input.set("RemoteGamePadFallback", remote_gamepad_fallback.GetValue());
+	auto remoteGamepad = input.set("RemoteGamePad");
+	for (const auto& device : remote_gamepad_devices)
+	{
+		auto entry = remoteGamepad.set("Device");
+		entry.set_attribute("id", device.device_id);
+		entry.set_attribute("token", device.token);
+		entry.set_attribute("name", device.name);
+		entry.set_attribute("lastConnected", device.last_connected);
+	}
 
 	// emulated usb devices
 	auto usbdevices = config.set("EmulatedUsbDevices");

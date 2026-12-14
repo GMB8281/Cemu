@@ -21,6 +21,7 @@
 #include "input/api/GameCube/GameCubeControllerProvider.h"
 
 #include "config/ActiveSettings.h"
+#include "config/CemuConfig.h"
 #include "input/ControllerFactory.h"
 #include <pugixml.hpp>
 #include "Cafe/GameProfile/GameProfile.h"
@@ -731,31 +732,54 @@ std::optional<glm::ivec2> InputManager::get_right_down_mouse_info(bool* is_pad)
 }
 
 
-// While a remote GamePad is paired, player 1 must be a Wii U GamePad: the remote
-// state is applied inside VPADController::VPADRead, which vpad::VPADRead only
-// calls when a VPAD emulated controller exists. Runs on the input thread with no
-// lock held (set_controller takes the exclusive lock itself).
+// The remote GamePad temporarily replaces player 1's emulated controller with
+// a VPAD. Keep the configured controller alive so it can be restored when the
+// remote device disconnects. Pairing alone must never change the active input.
 static void EnsureRemoteGamepadIsPlayerOne()
 {
+	static EmulatedControllerPtr s_fallbackController;
+	static EmulatedControllerPtr s_remoteController;
 	static auto s_lastCheck = std::chrono::steady_clock::time_point{};
 	const auto now = std::chrono::steady_clock::now();
 	if ((now - s_lastCheck) < std::chrono::milliseconds(500))
 		return;
 	s_lastCheck = now;
 
-	if (!RemoteGamepadServer::Get().IsPaired())
-		return;
 	// never fight the user while the input configuration window is open
 	if (WindowSystem::InputConfigWindowHasFocus())
 		return;
 
 	auto& instance = InputManager::instance();
 	const auto playerOne = instance.get_controller(0);
-	if (playerOne && playerOne->type() == EmulatedController::Type::VPAD)
+	if (RemoteGamepadServer::Get().IsConnected())
+	{
+		if (playerOne && playerOne->type() == EmulatedController::Type::VPAD)
+			return;
+
+		// If another controller was configured for player 1, hold its full
+		// emulated-controller profile for restoration on disconnect.
+		auto remoteController = ControllerFactory::CreateEmulatedController(0, EmulatedController::Type::VPAD);
+		s_fallbackController = instance.set_controller(remoteController);
+		s_remoteController = std::move(remoteController);
+		cemuLog_log(LogType::Force, "Remote GamePad: temporarily using Wii U GamePad as player 1 controller");
+		return;
+	}
+
+	if (!s_remoteController)
 		return;
 
-	instance.set_controller(0, EmulatedController::Type::VPAD);
-	cemuLog_log(LogType::Force, "Remote GamePad: forcing Wii U GamePad as player 1 controller");
+	// Only restore if player 1 is still the temporary remote controller. This
+	// avoids overwriting a deliberate controller change made by the user.
+	if (instance.get_controller(0) == s_remoteController && GetConfig().remote_gamepad_fallback)
+	{
+		if (s_fallbackController)
+			instance.set_controller(s_fallbackController);
+		else
+			instance.delete_controller(0);
+		cemuLog_log(LogType::Force, "Remote GamePad: restored player 1 fallback input");
+	}
+	s_fallbackController.reset();
+	s_remoteController.reset();
 }
 
 

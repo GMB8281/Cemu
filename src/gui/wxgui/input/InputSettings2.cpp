@@ -14,10 +14,12 @@
 #include <wx/combobox.h>
 #include <wx/button.h>
 #include <wx/statline.h>
+#include <wx/checkbox.h>
 #include <wx/bmpbuttn.h>
 #include <wx/settings.h>
 
 #include "config/ActiveSettings.h"
+#include "config/CemuConfig.h"
 #include "wxgui/input/InputAPIAddWindow.h"
 #include "input/ControllerFactory.h"
 
@@ -78,6 +80,15 @@ InputSettings2::InputSettings2(wxWindow* parent)
 	m_low_battery = wxHelper::LoadThemedBitmapFromPNG(INPUT_LOW_BATTERY_png, sizeof(INPUT_LOW_BATTERY_png), wxSystemSettings::GetColour(wxSYS_COLOUR_WINDOWTEXT));
 
 	auto* sizer = new wxBoxSizer(wxVERTICAL);
+	auto* remoteFallback = new wxCheckBox(this, wxID_ANY,
+		_("Use the previous Player 1 input when the remote GamePad is disconnected"));
+	remoteFallback->SetValue(GetConfig().remote_gamepad_fallback.GetValue());
+	remoteFallback->Bind(wxEVT_CHECKBOX, [](wxCommandEvent& event) {
+		auto configLock = GetConfigHandle().Lock();
+		GetConfig().remote_gamepad_fallback = event.IsChecked();
+		GetConfigHandle().Save();
+	});
+	sizer->Add(remoteFallback, 0, wxALL | wxALIGN_LEFT, 8);
 
 	m_notebook = new wxNotebook(this, wxID_ANY);
 	for(size_t i = 0; i < InputManager::kMaxController; ++i)

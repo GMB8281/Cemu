@@ -234,7 +234,7 @@ namespace vpad
 
 		// The remote GamePad drives player 1. Resolve it by player index so it works
 		// even if the emulated GamePad ended up in the second VPAD slot.
-		if (channel == 0 && RemoteGamepadServer::Get().IsPaired())
+		if (channel == 0 && RemoteGamepadServer::Get().IsConnected())
 		{
 			if (const auto playerOne = InputManager::instance().get_controller(0))
 			{

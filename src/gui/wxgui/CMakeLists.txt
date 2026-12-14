@@ -151,6 +151,24 @@ target_include_directories(CemuWxGui PUBLIC "../")
 # PUBLIC because rapidjson/document.h is included in ChecksumTool.h
 target_include_directories(CemuWxGui PUBLIC ${RAPIDJSON_INCLUDE_DIRS})
 
+if(MSVC)
+  # vcpkg uses distinct library names for the Windows Debug and Release builds.
+  find_path(QRENCODE_INCLUDE_DIR NAMES qrencode.h REQUIRED)
+  find_library(QRENCODE_LIBRARY_RELEASE NAMES qrencode REQUIRED)
+  find_library(QRENCODE_LIBRARY_DEBUG NAMES qrencoded REQUIRED)
+  target_include_directories(CemuWxGui PRIVATE ${QRENCODE_INCLUDE_DIR})
+  set(QRENCODE_LINK_LIBRARIES
+    optimized ${QRENCODE_LIBRARY_RELEASE}
+    debug ${QRENCODE_LIBRARY_DEBUG}
+  )
+else()
+  # On Unix-like triplets the library keeps the same name in Debug and Release.
+  # vcpkg also provides a pkg-config file for the active build configuration.
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(QRENCODE REQUIRED IMPORTED_TARGET libqrencode)
+  set(QRENCODE_LINK_LIBRARIES PkgConfig::QRENCODE)
+endif()
+
 target_link_libraries(CemuWxGui PRIVATE
   CemuCommon
   CemuUtil
@@ -160,6 +178,7 @@ target_link_libraries(CemuWxGui PRIVATE
   CemuComponents
   pugixml::pugixml
   CemuCafe
+  ${QRENCODE_LINK_LIBRARIES}
   PUBLIC
   CURL::libcurl
 )

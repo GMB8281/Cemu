@@ -93,6 +93,8 @@ struct wxCemuConfig
 	Vector2i pad_position{-1, -1};
 	Vector2i pad_size{-1, -1};
 	ConfigValue<bool> pad_maximized;
+	ConfigValue<bool> remote_gamepad_enabled{ false };
+	ConfigValue<bool> remote_gamepad_hide_dialogs{ false };
 
 	ConfigValue<bool> check_update{true};
 	ConfigValue<bool> receive_untested_updates{false};

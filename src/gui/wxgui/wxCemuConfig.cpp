@@ -52,6 +52,8 @@ void wxCemuConfig::Load(XMLConfigParser& parser)
 	pad_size.x = parser.get("pad_size").get("x", -1);
 	pad_size.y = parser.get("pad_size").get("y", -1);
 	pad_maximized = parser.get("pad_maximized", false);
+	remote_gamepad_enabled = parser.get("remote_gamepad_enabled", false);
+	remote_gamepad_hide_dialogs = parser.get("remote_gamepad_hide_dialogs", false);
 
 	auto gamelist = parser.get("GameList");
 	game_list_style = gamelist.get("style", 0);
@@ -153,6 +155,8 @@ void wxCemuConfig::Save(XMLConfigParser& config)
 	psize.set<sint32>("x", pad_size.x);
 	psize.set<sint32>("y", pad_size.y);
 	config.set<bool>("pad_maximized", pad_maximized);
+	config.set<bool>("remote_gamepad_enabled", remote_gamepad_enabled);
+	config.set<bool>("remote_gamepad_hide_dialogs", remote_gamepad_hide_dialogs);
 	config.set<bool>("show_icon_column", show_icon_column);
 
 	auto gamelist = config.set("GameList");

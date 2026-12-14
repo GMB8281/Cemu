@@ -67,6 +67,13 @@ public:
 		std::uint16_t udpPort = 0;
 	};
 
+	struct PairedDeviceInfo
+	{
+		std::string id;
+		std::string name;
+		std::int64_t lastConnectedUnix = 0;
+	};
+
 	static RemoteGamepadServer& Get();
 
 	RemoteGamepadServer(const RemoteGamepadServer&) = delete;
@@ -76,6 +83,13 @@ public:
 	void Stop();
 	bool IsRunning() const;
 	bool IsPaired() const;
+	bool IsConnected() const;
+	size_t GetPairedDeviceCount() const;
+	std::uint64_t GetPairingGeneration() const;
+	std::vector<PairedDeviceInfo> GetPairedDevices() const;
+	bool RemovePairedDevice(const std::string& deviceId);
+	void ClearPairedDevices();
+	bool GetPairingInfo(PairingInfo& info) const;
 
 	// True only when a video client is connected AND the 60 fps capture interval
 	// has elapsed. Renderers must use this instead of IsStreaming() so the

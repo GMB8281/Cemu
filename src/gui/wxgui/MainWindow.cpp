@@ -64,8 +64,292 @@
 
 #include "Cafe/HW/Latte/Renderer/Renderer.h" // For renderer API checks
 
+#include <qrencode.h>
+#include <wx/bitmap.h>
+#include <wx/button.h>
+#include <wx/dcmemory.h>
+#include <wx/dialog.h>
+#include <wx/sizer.h>
+#include <wx/statbmp.h>
+#include <wx/stattext.h>
+#include <wx/timer.h>
+#include <wx/listctrl.h>
+#include <wx/datetime.h>
+#include <chrono>
+#include <ctime>
+#include <functional>
+#include <unordered_map>
+#include <utility>
+
 extern WindowSystem::WindowInfo g_window_info;
 extern std::shared_mutex g_mutex;
+
+namespace
+{
+class RemoteGamepadInfoDialog final : public wxDialog
+{
+public:
+	RemoteGamepadInfoDialog(wxWindow* parent, const RemoteGamepadServer::PairingInfo& info,
+		const wxString& status, int autoCloseMs = 0, bool closeWhenPaired = false)
+		: wxDialog(parent, wxID_ANY, _("Remote GamePad"), wxDefaultPosition, wxDefaultSize,
+			wxDEFAULT_DIALOG_STYLE | wxSTAY_ON_TOP),
+		  m_timer(this)
+	{
+		auto* root = new wxBoxSizer(wxVERTICAL);
+		if (!status.empty())
+		{
+			auto* statusText = new wxStaticText(this, wxID_ANY, status);
+			statusText->Wrap(440);
+			root->Add(statusText, 0, wxALL | wxEXPAND, 10);
+		}
+
+		auto* content = new wxBoxSizer(wxHORIZONTAL);
+		const std::string payload = fmt::format("cemu-remote://pair?host={}&port={}&pin={}",
+			info.address, info.httpPort, info.pin);
+		QRcode* qr = QRcode_encodeString(payload.c_str(), 0, QR_ECLEVEL_M, QR_MODE_8, 1);
+		if (qr)
+		{
+			constexpr int scale = 5;
+			constexpr int quietZone = 4;
+			const int bitmapSize = (qr->width + quietZone * 2) * scale;
+			wxBitmap bitmap(bitmapSize, bitmapSize);
+			wxMemoryDC dc(bitmap);
+			dc.SetBackground(*wxWHITE_BRUSH);
+			dc.Clear();
+			dc.SetPen(*wxBLACK_PEN);
+			dc.SetBrush(*wxBLACK_BRUSH);
+			for (int y = 0; y < qr->width; ++y)
+			{
+				for (int x = 0; x < qr->width; ++x)
+				{
+					if (qr->data[y * qr->width + x] & 1)
+						dc.DrawRectangle((x + quietZone) * scale, (y + quietZone) * scale, scale, scale);
+				}
+			}
+			dc.SelectObject(wxNullBitmap);
+			QRcode_free(qr);
+			content->Add(new wxStaticBitmap(this, wxID_ANY, bitmap), 0, wxALL, 10);
+		}
+
+		auto* details = new wxFlexGridSizer(2, 5, 12);
+		details->Add(new wxStaticText(this, wxID_ANY, _("IP address:")), 0, wxALIGN_CENTER_VERTICAL);
+		details->Add(new wxStaticText(this, wxID_ANY, wxString::FromUTF8(info.address.c_str())), 0, wxALIGN_CENTER_VERTICAL);
+		details->Add(new wxStaticText(this, wxID_ANY, _("Port:")), 0, wxALIGN_CENTER_VERTICAL);
+		details->Add(new wxStaticText(this, wxID_ANY, wxString::Format("%u", static_cast<unsigned int>(info.httpPort))), 0, wxALIGN_CENTER_VERTICAL);
+		details->Add(new wxStaticText(this, wxID_ANY, _("PIN:")), 0, wxALIGN_CENTER_VERTICAL);
+		details->Add(new wxStaticText(this, wxID_ANY, wxString::FromUTF8(info.pin.c_str())), 0, wxALIGN_CENTER_VERTICAL);
+		content->Add(details, 1, wxALL | wxALIGN_CENTER_VERTICAL, 10);
+		root->Add(content, 0, wxEXPAND);
+
+		m_autoCloseMs = autoCloseMs;
+		m_closeWhenPaired = closeWhenPaired;
+		if (autoCloseMs > 0)
+		{
+			m_countdownText = new wxStaticText(this, wxID_ANY, wxEmptyString);
+			root->Add(m_countdownText, 0, wxLEFT | wxRIGHT | wxBOTTOM, 10);
+			m_autoCloseDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(autoCloseMs);
+		}
+		if (closeWhenPaired)
+			m_initialPairingGeneration = RemoteGamepadServer::Get().GetPairingGeneration();
+
+		auto* buttons = new wxBoxSizer(wxHORIZONTAL);
+		auto* closeButton = new wxButton(this, wxID_ANY, _("Close"));
+		closeButton->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) {
+			if (IsModal())
+				EndModal(wxID_OK);
+			else
+				Destroy();
+		});
+		buttons->AddStretchSpacer();
+		buttons->Add(closeButton, 0, wxALL, 8);
+		root->Add(buttons, 0, wxEXPAND);
+		SetSizerAndFit(root);
+		CentreOnParent();
+		SetEscapeId(wxID_CANCEL);
+
+		if (autoCloseMs > 0 || closeWhenPaired)
+		{
+			if (autoCloseMs > 0)
+				UpdateCountdown();
+			Bind(wxEVT_TIMER, [this](wxTimerEvent&) {
+				const bool completed = m_closeWhenPaired
+					? RemoteGamepadServer::Get().GetPairingGeneration() > m_initialPairingGeneration
+					: RemoteGamepadServer::Get().IsConnected();
+				const bool timedOut = m_autoCloseMs > 0 && UpdateCountdown();
+				if (completed || timedOut)
+					CloseFromTimer();
+			}, m_timer.GetId());
+			m_timer.Start(250);
+		}
+	}
+
+	void ShowAutoClose()
+	{
+		Show();
+		Raise();
+	}
+
+private:
+	void CloseFromTimer()
+	{
+		m_timer.Stop();
+		if (IsModal())
+			EndModal(wxID_OK);
+		else
+			Destroy();
+	}
+
+	bool UpdateCountdown()
+	{
+		const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+			m_autoCloseDeadline - std::chrono::steady_clock::now()).count();
+		if (remaining <= 0)
+			return true;
+		const int seconds = static_cast<int>((remaining + 999) / 1000);
+		if (m_countdownText && seconds != m_lastCountdownSeconds)
+		{
+			m_lastCountdownSeconds = seconds;
+			m_countdownText->SetLabel(wxString::Format(_("This dialog will close in %d seconds."), seconds));
+			Layout();
+			Fit();
+		}
+		return false;
+	}
+
+	wxTimer m_timer;
+	wxStaticText* m_countdownText = nullptr;
+	std::chrono::steady_clock::time_point m_autoCloseDeadline{};
+	int m_autoCloseMs = 0;
+	bool m_closeWhenPaired = false;
+	std::uint64_t m_initialPairingGeneration = 0;
+	int m_lastCountdownSeconds = -1;
+};
+
+void ShowRemoteGamepadPairingDialog(wxWindow* parent, const RemoteGamepadServer::PairingInfo& info,
+	const wxString& status)
+{
+	// Both entry points use the same persistent dialog. It closes only after the
+	// server accepts a successful /pair request, never because a timer expired.
+	RemoteGamepadInfoDialog dialog(parent, info, status, 0, true);
+	dialog.ShowModal();
+}
+
+class RemoteGamepadDevicesDialog final : public wxDialog
+{
+public:
+	using EnsurePairingServer = std::function<bool(RemoteGamepadServer::PairingInfo&, std::string&)>;
+
+	explicit RemoteGamepadDevicesDialog(wxWindow* parent, EnsurePairingServer ensurePairingServer)
+		: wxDialog(parent, wxID_ANY, _("Paired Remote GamePads"), wxDefaultPosition, wxSize(780, 440)),
+		  m_ensurePairingServer(std::move(ensurePairingServer))
+	{
+		auto* root = new wxBoxSizer(wxVERTICAL);
+		m_emptyText = new wxStaticText(this, wxID_ANY, _("No GamePads are paired."));
+		root->Add(m_emptyText, 0, wxALL, 10);
+		m_list = new wxListCtrl(this, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+			wxLC_REPORT | wxLC_SINGLE_SEL | wxLC_HRULES | wxLC_VRULES);
+		m_list->InsertColumn(0, _("Device name"), wxLIST_FORMAT_LEFT, 430);
+		m_list->InsertColumn(1, _("Last connected"), wxLIST_FORMAT_LEFT, 240);
+		root->Add(m_list, 1, wxALL | wxEXPAND, 10);
+
+		auto* buttons = new wxBoxSizer(wxHORIZONTAL);
+		m_pairButton = new wxButton(this, wxID_ANY, _("Pair new GamePad..."));
+		m_pairButton->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { PairNewDevice(); });
+		buttons->Add(m_pairButton, 0, wxALL, 8);
+		m_removeButton = new wxButton(this, wxID_ANY, _("Remove"));
+		m_removeButton->Enable(false);
+		m_removeButton->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { RemoveSelected(); });
+		m_list->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent&) { m_removeButton->Enable(true); });
+		m_list->Bind(wxEVT_LIST_ITEM_DESELECTED, [this](wxListEvent&) {
+			m_removeButton->Enable(m_list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED) != -1);
+		});
+		buttons->Add(m_removeButton, 0, wxALL, 8);
+		buttons->AddStretchSpacer();
+		auto* closeButton = new wxButton(this, wxID_OK, _("Close"));
+		closeButton->Bind(wxEVT_BUTTON, [this](wxCommandEvent&) { EndModal(wxID_OK); });
+		buttons->Add(closeButton, 0, wxALL, 8);
+		root->Add(buttons, 0, wxEXPAND);
+		SetSizer(root);
+		RefreshDevices();
+		CentreOnParent();
+	}
+
+private:
+	void RefreshDevices()
+	{
+		m_list->DeleteAllItems();
+		m_deviceIds.clear();
+		const auto devices = RemoteGamepadServer::Get().GetPairedDevices();
+		std::unordered_map<std::string, size_t> nameCounts;
+		for (const auto& device : devices)
+			++nameCounts[device.name.empty() ? "Remote GamePad" : device.name];
+		std::unordered_map<std::string, size_t> nameIndices;
+		for (const auto& device : devices)
+		{
+			const std::string rawName = device.name.empty() ? "Remote GamePad" : device.name;
+			std::string displayName = rawName;
+			if (nameCounts[rawName] > 1)
+				displayName += fmt::format(" ({})", ++nameIndices[rawName]);
+			const long row = m_list->InsertItem(m_list->GetItemCount(), wxString::FromUTF8(displayName.c_str()));
+			if (device.lastConnectedUnix > 0)
+			{
+				const wxDateTime lastConnected(static_cast<std::time_t>(device.lastConnectedUnix));
+				m_list->SetItem(row, 1, lastConnected.IsValid() ? lastConnected.Format("%Y-%m-%d %H:%M:%S") : _("Unknown"));
+			}
+			else
+				m_list->SetItem(row, 1, _("Never"));
+			m_deviceIds.push_back(device.id);
+		}
+		m_removeButton->Enable(false);
+		m_list->SetColumnWidth(0, 430);
+		m_list->SetColumnWidth(1, 240);
+		m_emptyText->Show(m_deviceIds.empty());
+		m_list->Show(!m_deviceIds.empty());
+		Layout();
+		Fit();
+	}
+
+	void PairNewDevice()
+	{
+		RemoteGamepadServer::PairingInfo pairingInfo;
+		std::string error;
+		if (!m_ensurePairingServer || !m_ensurePairingServer(pairingInfo, error))
+		{
+			if (error.empty())
+				error = "Could not start the Remote GamePad server or retrieve pairing information";
+			wxMessageBox(wxString::FromUTF8(error.c_str()),
+				_("Remote GamePad"), wxOK | wxICON_ERROR, this);
+			return;
+		}
+		ShowRemoteGamepadPairingDialog(this, pairingInfo,
+			_("Scan this QR code with the Cemu Remote GamePad app."));
+		RefreshDevices();
+	}
+
+	void RemoveSelected()
+	{
+		const long row = m_list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+		if (row < 0 || static_cast<size_t>(row) >= m_deviceIds.size())
+			return;
+		if (RemoteGamepadServer::Get().RemovePairedDevice(m_deviceIds[static_cast<size_t>(row)]))
+			RefreshDevices();
+	}
+
+	EnsurePairingServer m_ensurePairingServer;
+	wxStaticText* m_emptyText = nullptr;
+	wxListCtrl* m_list = nullptr;
+	wxButton* m_pairButton = nullptr;
+	wxButton* m_removeButton = nullptr;
+	std::vector<std::string> m_deviceIds;
+};
+
+void ShowRemoteGamepadStatusDialog(wxWindow* parent, const RemoteGamepadServer::PairingInfo& info,
+	const wxString& status, int autoCloseMs)
+{
+	auto* dialog = new RemoteGamepadInfoDialog(parent, info, status, autoCloseMs);
+	dialog->ShowAutoClose();
+}
+}
 
 enum
 {
@@ -86,6 +370,8 @@ enum
 	MAINFRAME_MENU_ID_OPTIONS_FULLSCREEN = 20200,
 	MAINFRAME_MENU_ID_OPTIONS_SECOND_WINDOW_PADVIEW,
 	MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD,
+	MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD_HIDE_DIALOGS,
+	MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD_MANAGE,
 	MAINFRAME_MENU_ID_OPTIONS_GRAPHIC,
 	MAINFRAME_MENU_ID_OPTIONS_GRAPHIC_PACKS2,
 	MAINFRAME_MENU_ID_OPTIONS_GENERAL,
@@ -190,6 +476,8 @@ EVT_MENU_RANGE(MAINFRAME_MENU_ID_OPTIONS_LANGUAGE_JAPANESE, MAINFRAME_MENU_ID_OP
 EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_FULLSCREEN, MainWindow::OnOptionsInput)
 EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_SECOND_WINDOW_PADVIEW, MainWindow::OnOptionsInput)
 EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD, MainWindow::OnOptionsInput)
+EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD_HIDE_DIALOGS, MainWindow::OnOptionsInput)
+EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD_MANAGE, MainWindow::OnOptionsInput)
 EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_GRAPHIC, MainWindow::OnOptionsInput)
 EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_GRAPHIC_PACKS2, MainWindow::OnOptionsInput)
 EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_GENERAL, MainWindow::OnOptionsInput)
@@ -623,6 +911,23 @@ bool MainWindow::FileLoad(const fs::path launchPath, wxLaunchGameEvent::INITIATE
 
 	CreateCanvas();
 	CafeSystem::LaunchForegroundTitle();
+	if (GetWxGUIConfig().remote_gamepad_enabled && !GetWxGUIConfig().remote_gamepad_hide_dialogs && RemoteGamepadServer::Get().IsRunning())
+	{
+		RemoteGamepadServer::PairingInfo pairingInfo;
+		if (RemoteGamepadServer::Get().GetPairingInfo(pairingInfo))
+		{
+			if (!RemoteGamepadServer::Get().IsPaired())
+			{
+				ShowRemoteGamepadStatusDialog(this, pairingInfo,
+					_("No remote GamePad is paired. Scan the QR code to pair one."), 60000);
+			}
+			else if (!RemoteGamepadServer::Get().IsConnected())
+			{
+				ShowRemoteGamepadStatusDialog(this, pairingInfo,
+					_("Waiting for a paired remote GamePad to connect. Scan the QR code to pair another device."), 30000);
+			}
+		}
+	}
 	RecreateMenu();
 	UpdateChildWindowTitleRunningState();
 
@@ -914,31 +1219,83 @@ void MainWindow::OnOptionsInput(wxCommandEvent& event)
 			{
 				RemoteGamepadServer::PairingInfo pairingInfo;
 				std::string error;
-				if (!RemoteGamepadServer::Get().Start(pairingInfo, error))
+				GetWxGUIConfig().remote_gamepad_enabled = true;
+				if (!RemoteGamepadServer::Get().IsRunning() && !RemoteGamepadServer::Get().Start(pairingInfo, error))
 				{
+					GetWxGUIConfig().remote_gamepad_enabled = false;
+					g_wxConfig.Save();
 					if (auto* item = m_menuBar->FindItem(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD))
 						item->Check(false);
-					wxMessageBox(wxString::FromUTF8(error), _("Remote GamePad"), wxOK | wxICON_ERROR, this);
+					wxMessageBox(wxString::FromUTF8(error.c_str()), _("Remote GamePad"), wxOK | wxICON_ERROR, this);
 					break;
 				}
+				if (!RemoteGamepadServer::Get().GetPairingInfo(pairingInfo))
+				{
+					GetWxGUIConfig().remote_gamepad_enabled = false;
+					g_wxConfig.Save();
+					if (auto* item = m_menuBar->FindItem(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD))
+						item->Check(false);
+					break;
+				}
+				g_wxConfig.Save();
+				ShowRemoteGamepadPairingDialog(this, pairingInfo, wxEmptyString);
 
-				const std::string pairingUrl = fmt::format("http://{}:{}/pair?pin={}", pairingInfo.address, pairingInfo.httpPort, pairingInfo.pin);
-				const wxString message = wxString::Format(
-					_("Remote GamePad server is running.\nPairing PIN: %s\nOpen this address on your phone: %s\nUDP input port: %u\nKeep both devices on the same local network. The server keeps running after this dialog is closed, so the phone can pair at any time. Uncheck the menu item to stop it."),
-					wxString::FromUTF8(pairingInfo.pin), wxString::FromUTF8(pairingUrl), static_cast<unsigned int>(pairingInfo.udpPort));
-				wxMessageBox(message, _("Remote GamePad"), wxOK | wxICON_INFORMATION, this);
-
-				// The listener stays alive: pairing is asynchronous from the phone's
-				// point of view. The checkmark reflects "service running".
 				if (auto* item = m_menuBar->FindItem(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD))
-					item->Check(RemoteGamepadServer::Get().IsRunning());
+					item->Check(GetWxGUIConfig().remote_gamepad_enabled);
 			}
 			else
 			{
+				GetWxGUIConfig().remote_gamepad_enabled = false;
+				g_wxConfig.Save();
 				RemoteGamepadServer::Get().Stop();
+				RemoteGamepadServer::Get().ClearPairedDevices();
 			}
 			break;
 		}
+	case MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD_HIDE_DIALOGS:
+	{
+		GetWxGUIConfig().remote_gamepad_hide_dialogs = event.IsChecked();
+		g_wxConfig.Save();
+		break;
+	}
+	case MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD_MANAGE:
+	{
+		RemoteGamepadDevicesDialog dialog(this,
+			[this](RemoteGamepadServer::PairingInfo& pairingInfo, std::string& error) {
+				auto& remoteGamepadServer = RemoteGamepadServer::Get();
+				const bool wasRunning = remoteGamepadServer.IsRunning();
+				if (!wasRunning && !remoteGamepadServer.Start(pairingInfo, error))
+				{
+					GetWxGUIConfig().remote_gamepad_enabled = false;
+					g_wxConfig.Save();
+					if (auto* item = m_menuBar->FindItem(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD))
+						item->Check(false);
+					return false;
+				}
+
+				if (!remoteGamepadServer.GetPairingInfo(pairingInfo))
+				{
+					if (!wasRunning)
+						remoteGamepadServer.Stop();
+					const bool serverIsRunning = remoteGamepadServer.IsRunning();
+					GetWxGUIConfig().remote_gamepad_enabled = serverIsRunning;
+					g_wxConfig.Save();
+					if (auto* item = m_menuBar->FindItem(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD))
+						item->Check(serverIsRunning);
+					error = "Remote GamePad server is running but pairing information is unavailable";
+					return false;
+				}
+
+				// Pairing from the device manager implicitly enables and persists the LAN server.
+				GetWxGUIConfig().remote_gamepad_enabled = true;
+				g_wxConfig.Save();
+				if (auto* item = m_menuBar->FindItem(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD))
+					item->Check(true);
+				return true;
+			});
+		dialog.ShowModal();
+		break;
+	}
 	case MAINFRAME_MENU_ID_OPTIONS_GRAPHIC_PACKS2:
 	{
 		if (m_graphic_pack_window)
@@ -1341,6 +1698,19 @@ void MainWindow::LoadSettings()
 {
 	GetConfigHandle().Load();
 	const auto& config = GetWxGUIConfig();
+	if (config.remote_gamepad_enabled && !RemoteGamepadServer::Get().IsRunning())
+	{
+		RemoteGamepadServer::PairingInfo pairingInfo;
+		std::string error;
+		if (!RemoteGamepadServer::Get().Start(pairingInfo, error))
+		{
+			GetWxGUIConfig().remote_gamepad_enabled = false;
+			g_wxConfig.Save();
+			wxMessageBox(wxString::FromUTF8(error.c_str()), _("Remote GamePad"), wxOK | wxICON_ERROR, this);
+		}
+	}
+	if (auto* item = m_menuBar->FindItem(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD))
+		item->Check(GetWxGUIConfig().remote_gamepad_enabled);
 
 	if(config.check_update)
 		m_update_available = CemuUpdateWindow::IsUpdateAvailableAsync();
@@ -2294,7 +2664,13 @@ void MainWindow::RecreateMenu()
 	m_padViewMenuItem = optionsMenu->AppendCheckItem(MAINFRAME_MENU_ID_OPTIONS_SECOND_WINDOW_PADVIEW, _("&Separate GamePad view"));
 	m_padViewMenuItem->Check(wxConfig.pad_open);
 	auto* remoteGamepadMenuItem = optionsMenu->AppendCheckItem(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD, _("Remote GamePad (LAN)"));
-	remoteGamepadMenuItem->Check(RemoteGamepadServer::Get().IsPaired());
+	remoteGamepadMenuItem->Check(GetWxGUIConfig().remote_gamepad_enabled);
+	auto* hideRemoteGamepadDialogsItem = optionsMenu->AppendCheckItem(
+		MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD_HIDE_DIALOGS, _("Hide GamePad connection dialogs"));
+	hideRemoteGamepadDialogsItem->Check(GetWxGUIConfig().remote_gamepad_hide_dialogs);
+	auto* manageRemoteGamepadsItem = optionsMenu->Append(
+		MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD_MANAGE, _("Manage paired GamePads..."));
+	manageRemoteGamepadsItem->Enable(true);
 	optionsMenu->AppendSeparator();
 	#if BOOST_OS_MACOS
 	optionsMenu->Append(MAINFRAME_MENU_ID_OPTIONS_MAC_SETTINGS, _("&Settings..." "\tCtrl-,"));

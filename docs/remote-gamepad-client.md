@@ -17,16 +17,16 @@ O Cemu expõe três canais na rede local:
 
 O servidor escuta em IPv4 em todas as interfaces. A porta HTTP padrão é `26760` e a porta UDP padrão é `26761`. Se uma porta estiver ocupada, o Cemu escolhe uma porta livre. Portanto, use sempre as portas mostradas na janela do Cemu e/ou devolvidas pela resposta de pareamento; não as fixe no cliente.
 
-O serviço aceita um único dispositivo pareado por vez. A autenticação é vinculada ao endereço IP que fez o pareamento e a um token aleatório de sessão.
+O serviço aceita vários dispositivos pareados, mas somente um pode manter a sessão de entrada/vídeo ativa por vez. Cada instalação do app deve gerar um `device_id` estável (UUID), guardar o token recebido e reutilizá-los para reconectar. O token é a credencial do dispositivo; ele não depende do endereço IP, que pode mudar por DHCP.
 
 ## 2. Pareamento
 
 1. No Cemu, abra **Options → Remote GamePad (LAN)**.
-2. O Cemu inicia o servidor e mostra o endereço HTTP, o PIN e a porta UDP.
-3. O cliente deve fazer um `GET` ao URL mostrado, por exemplo:
+2. O Cemu inicia o servidor e mostra um QR Code e somente o IP, a porta TCP e o PIN. O QR contém um URI `cemu-remote://pair?host=...&port=...&pin=...`.
+3. O cliente gera ou recupera o seu `device_id` persistente e faz um `GET` para `/pair`, por exemplo:
 
 ```http
-GET /pair?pin=123456 HTTP/1.1
+GET /pair?pin=123456&device_id=3c2f8d48-7b7a-44a7-aed4-4ce9900f18d7&name=Pixel%208 HTTP/1.1
 Host: 192.168.1.10:26760
 ```
 
@@ -34,6 +34,9 @@ Uma resposta válida é `200 OK` com JSON semelhante a:
 
 ```json
 {
+  "return_code": 4,
+  "status": "paired",
+  "message": "GamePad paired successfully",
   "protocol": "cemu-remote-gamepad-v1",
   "token": "<32 caracteres hexadecimais>",
   "udp_port": 26761,
@@ -45,14 +48,18 @@ Uma resposta válida é `200 OK` com JSON semelhante a:
 }
 ```
 
-O token tem 128 bits aleatórios, codificados em 32 caracteres hexadecimais. Guarde-o apenas durante a sessão e envie-o em todos os pedidos autenticados e pacotes UDP.
+O parâmetro `name` deve conter o nome/modelo do dispositivo em UTF-8 codificado como componente de URL (percent-encoding). O Cemu exibe esse nome em **Options → Manage paired GamePads**. O endpoint `/resume` também aceita `name` e atualiza o nome salvo sem exigir um novo pareamento. Se o nome estiver ausente, o Cemu usa `Android GamePad`.
 
-Erros relevantes:
+O token tem 128 bits aleatórios, codificados em 32 caracteres hexadecimais. Guarde-o de forma persistente junto ao `device_id` e envie-o em todos os pedidos autenticados e pacotes UDP. Para reconectar sem pedir o PIN novamente, use `GET /resume?device_id=<DEVICE_ID>&token=<TOKEN>&name=<DEVICE_MODEL>`. O endpoint `/resume` devolve o mesmo JSON de sessão do pareamento. Um novo `device_id` exige o PIN; o mesmo ID recebe o token que já estava salvo no Cemu.
 
-- `403 Forbidden`: PIN inválido ou token/endereço IP não autorizado.
-- `409 Conflict`: já existe outro endereço IP pareado ou já há um cliente de vídeo conectado.
+Erros e resultados da API são sempre identificados por `return_code`, `status` e `message` no JSON. Não use o texto de `message` para decidir o fluxo; use o código numérico descrito na seção **9. Códigos de retorno**.
 
-O pareamento permanece ativo até o usuário desativar **Options → Remote GamePad (LAN)** ou fechar o Cemu. A janela de serviço gera outro PIN/token quando é iniciada novamente.
+- `400 Bad Request`, código `3`: identidade do dispositivo ausente ou inválida.
+- `403 Forbidden`, código `2`: PIN incorreto no endpoint `/pair`.
+- `403 Forbidden`, código `1`: o dispositivo não está pareado no endpoint `/resume`.
+- `409 Conflict`, código `0`: outro GamePad já está conectado e ocupa a sessão exclusiva de controle/vídeo.
+
+Os dispositivos pareados permanecem salvos na configuração do Cemu mesmo após fechar o emulador. O serviço LAN também restaura o estado habilitado ao iniciar o Cemu, se a opção estava ligada. Desativar **Remote GamePad (LAN)** apaga todos os dispositivos pareados. O PIN muda a cada inicialização do servidor; os tokens dos dispositivos pareados não mudam.
 
 ## 3. Receber a tela do GamePad
 
@@ -68,6 +75,8 @@ A resposta usa:
 ```http
 HTTP/1.1 200 OK
 Content-Type: multipart/x-mixed-replace; boundary=cemu-frame
+X-Cemu-Return-Code: 5
+X-Cemu-Status: connected
 ```
 
 Cada parte contém um access unit H.264 no formato Annex B:
@@ -241,16 +250,35 @@ O Cemu envia a resposta de rumble para o endereço/porta UDP de origem do últim
 
 Use o mesmo socket UDP para enviar controles e receber rumble, ou garanta que o socket de recepção esteja ligado à mesma porta de origem usada nos datagramas `CGP1`. No Android, encaminhe `1`/`0` ao serviço de vibração do dispositivo. O Cemu envia apenas mudanças de estado, não um fluxo periódico.
 
-## 9. Exemplo de ciclo de vida do cliente
+## 9. Códigos de retorno e estados
 
-1. O usuário digita ou escaneia o URL e informa o PIN exibido no Cemu.
-2. O app faz `GET /pair?pin=...`, armazena o token em memória e lê `udp_port`.
+O protocolo usa `return_code` como resultado estruturado. Em respostas JSON, o campo `status` é um identificador legível para logs e `message` é somente uma descrição para o usuário. O cliente deve tomar decisões usando `return_code`, nunca comparando o texto da mensagem.
+
+| Código | Identificador | Significado | Origem |
+|---:|---|---|---|
+| `0` | `already_connected` | Conexão recusada porque outro GamePad já ocupa a sessão exclusiva. | HTTP `409` de `/stream`. |
+| `1` | `not_paired` | Token/identidade não corresponde a um GamePad pareado. | HTTP `403` de `/resume` ou `/stream`. |
+| `2` | `invalid_pin` | PIN de pareamento incorreto. | HTTP `403` de `/pair`. |
+| `3` | `unknown` | Erro não classificado ou identidade inválida. | Erros locais do cliente e HTTP `400` de `/pair`. |
+| `4` | `paired` | Pareamento ou retomada de pareamento concluída. | JSON `200` de `/pair` ou `/resume`. |
+| `5` | `connected` | Conexão exclusiva de vídeo aceita pelo Cemu. | Cabeçalho `X-Cemu-Return-Code: 5` na resposta `200` de `/stream`. |
+| `6` | `reconnecting` | O cliente perdeu temporariamente o stream e está tentando reconectar. | Estado local emitido pelo cliente Android. |
+| `7` | `connection_lost` | O cliente excedeu a janela de reconexão e encerrou a sessão. | Estado local emitido pelo cliente Android. |
+
+Os códigos `0` a `5` são resultados da comunicação com o Cemu. Os códigos `6` e `7` são estados de ciclo de vida produzidos pelo cliente Android: o Cemu não envia esses códigos por HTTP. O cliente atual aguarda até 15 segundos durante a reconexão antes de encerrar a sessão e retornar à tela principal.
+
+O gerenciador **Options → Manage paired GamePads** permite adicionar um novo dispositivo, remover dispositivos pareados e consultar a data/hora da última conexão. Ao desativar **Options → Remote GamePad (LAN)**, o servidor para e todos os pareamentos são apagados da configuração.
+
+## 10. Exemplo de ciclo de vida do cliente
+
+1. No primeiro uso, o usuário escaneia o QR exibido pelo Cemu (ou digita IP, porta e PIN). O app cria um `device_id` persistente.
+2. O app faz `GET /pair?pin=...&device_id=...`, armazena o token de forma persistente e lê `udp_port`. Nas conexões seguintes, faz `GET /resume?device_id=...&token=...` sem solicitar PIN.
 3. O app conecta `GET /stream?token=...`, lê access units H.264 do multipart e os entrega a um decoder `video/avc` (no Android, `MediaCodec` com saída em `Surface`).
 4. Um loop de entrada a 60–120 Hz envia `CGP1\n` + JSON com sequência crescente e estado completo.
 5. Um receiver UDP trata `CRMB` e aciona a vibração.
 6. Se o usuário habilitar a câmera, um produtor envia RGB888 cru de 640×480 para `/camera-rgb?token=...`. O servidor alimenta a superfície NV12 do Wii U.
 7. Se habilitar o microfone, um `AudioRecord` envia blocos PCM usando o pacote `CMIC`.
-8. Ao sair, feche streams e sockets. Para apagar o pareamento no emulador, desative **Options → Remote GamePad (LAN)**.
+8. Ao sair, feche streams e sockets. Desativar **Options → Remote GamePad (LAN)** para o servidor e apaga todos os dispositivos pareados. Para remover somente um dispositivo, use **Options → Manage paired GamePads** no Cemu.
 
 ### Pseudocódigo para o loop UDP
 
@@ -283,10 +311,10 @@ while (connected) {
 }
 ```
 
-## 10. Segurança, compatibilidade e limitações desta versão
+## 11. Segurança, compatibilidade e limitações desta versão
 
 - O servidor usa HTTP sem TLS e UDP sem criptografia. O PIN/token impede conexões casuais, mas não protege contra alguém que monitore ou controle a rede local. Use somente em uma LAN confiável; não encaminhe as portas para a Internet.
-- O servidor aceita um único cliente pareado e um único stream de vídeo simultâneo.
+- O servidor mantém vários dispositivos confiáveis, mas permite apenas um dispositivo ativo por vez. Um segundo dispositivo pode ser pareado enquanto o serviço está habilitado; ele só assume a sessão quando o dispositivo ativo desconectar ou deixar de enviar entrada por tempo suficiente.
 - O vídeo usa H.264 Baseline por OpenH264; não há fallback PNG para o stream da tela. A câmera usa RGB888 cru em 640×480. A latência real depende também do encoder/decoder e da rede.
 - A implementação cobre botões, sticks, gatilhos digitais via limiar, toque, acelerômetro, giroscópio, orientação, magnetômetro, câmera, microfone, bateria, estado de tela e rumble.
 - NFC/amiibo, IR e protocolos de acessórios adicionais não fazem parte desta primeira versão.

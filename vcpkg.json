@@ -69,7 +69,8 @@
     },
     "libusb",
     "openh264",
-    "libyuv"
+    "libyuv",
+    "libqrencode"
   ],
   "overrides": [
     {

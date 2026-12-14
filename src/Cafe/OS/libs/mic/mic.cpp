@@ -79,7 +79,7 @@ bool mic_isConnected(uint32 drcIndex)
 	if( drcIndex != 0 )
 		return false;
 
-	return InputManager::instance().get_vpad_controller(drcIndex) != nullptr || RemoteGamepadServer::Get().IsPaired();
+	return InputManager::instance().get_vpad_controller(drcIndex) != nullptr || RemoteGamepadServer::Get().IsConnected();
 }
 
 sint32 mic_availableSamples(uint32 drcIndex)

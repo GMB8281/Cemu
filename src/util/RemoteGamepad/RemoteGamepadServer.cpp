@@ -1,5 +1,6 @@
 #include "Common/precompiled.h"
 #include "util/RemoteGamepad/RemoteGamepadServer.h"
+#include "config/CemuConfig.h"
 
 #include <boost/asio.hpp>
 #include <wels/codec_api.h>
@@ -50,6 +51,28 @@ namespace
 namespace asio = boost::asio;
 using Tcp = asio::ip::tcp;
 using Udp = asio::ip::udp;
+
+enum class ApiReturnCode : int
+{
+    AlreadyConnected = 0,
+    NotPaired = 1,
+    InvalidPin = 2,
+    Unknown = 3,
+    Paired = 4,
+    Connected = 5,
+};
+
+constexpr int ApiCode(ApiReturnCode code)
+{
+    return static_cast<int>(code);
+}
+
+std::string MakeApiError(ApiReturnCode code, std::string_view status, std::string_view message)
+{
+    // All current status/message values passed here are compile-time protocol constants.
+    return fmt::format("{{\"return_code\":{},\"status\":\"{}\",\"message\":\"{}\"}}",
+        ApiCode(code), status, message);
+}
 
 constexpr std::uint16_t kDefaultHttpPort = 26760;
 constexpr std::uint16_t kDefaultUdpPort = 26761;
@@ -102,6 +125,40 @@ std::string MakePairingPin()
 	return fmt::format("{:06}", distribution(randomDevice));
 }
 
+int HexDigit(char value)
+{
+	if (value >= '0' && value <= '9') return value - '0';
+	if (value >= 'a' && value <= 'f') return value - 'a' + 10;
+	if (value >= 'A' && value <= 'F') return value - 'A' + 10;
+	return -1;
+}
+
+std::string UrlDecode(std::string_view value)
+{
+	std::string decoded;
+	decoded.reserve(value.size());
+	for (size_t i = 0; i < value.size(); ++i)
+	{
+		if (value[i] == '+' )
+			decoded.push_back(' ');
+		else if (value[i] == '%' && i + 2 < value.size())
+		{
+			const int high = HexDigit(value[i + 1]);
+			const int low = HexDigit(value[i + 2]);
+			if (high >= 0 && low >= 0)
+			{
+				decoded.push_back(static_cast<char>((high << 4) | low));
+				i += 2;
+			}
+			else
+				decoded.push_back(value[i]);
+		}
+		else
+			decoded.push_back(value[i]);
+	}
+	return decoded;
+}
+
 std::string QueryValue(std::string_view path, std::string_view key)
 {
 	const auto question = path.find('?');
@@ -114,7 +171,7 @@ std::string QueryValue(std::string_view path, std::string_view key)
 		const auto part = path.substr(0, amp);
 		const auto equal = part.find('=');
 		if (equal != std::string_view::npos && part.substr(0, equal) == key)
-			return std::string(part.substr(equal + 1));
+			return UrlDecode(part.substr(equal + 1));
 		if (amp == std::string_view::npos)
 			break;
 		path.remove_prefix(amp + 1);
@@ -410,7 +467,8 @@ private:
 	std::vector<std::uint8_t> m_yuv;
 };
 
-void WriteHttpResponse(Tcp::socket& socket, int status, std::string_view reason, std::string_view contentType, std::string_view body)
+void WriteHttpResponse(Tcp::socket& socket, int status, std::string_view reason, std::string_view contentType,
+	std::string_view body, std::string_view extraHeaders = {})
 {
 	const std::string headers = fmt::format(
 		"HTTP/1.1 {} {}\r\n"
@@ -419,8 +477,9 @@ void WriteHttpResponse(Tcp::socket& socket, int status, std::string_view reason,
 		"Cache-Control: no-store\r\n"
 		"Connection: close\r\n"
 		"Access-Control-Allow-Origin: *\r\n"
+		"{}"
 		"\r\n",
-		status, reason, contentType, body.size());
+		status, reason, contentType, body.size(), extraHeaders);
 	boost::system::error_code ec;
 	asio::write(socket, asio::buffer(headers), ec);
 	if (!ec && !body.empty())
@@ -443,6 +502,10 @@ struct RemoteGamepadServer::Impl
 	// Bumped whenever a new /stream client takes over or the server stops.
 	// The previous writer thread observes it and releases the slot.
 	std::atomic<std::uint64_t> streamGeneration{0};
+	// Monotonic counter incremented for every successful /pair request, including
+	// requests from devices that were already paired. UI dialogs use it to detect
+	// completion without relying on the paired-device count changing.
+	std::atomic<std::uint64_t> pairingGeneration{0};
 
 	std::thread acceptThread;
 	std::thread udpThread;
@@ -450,11 +513,19 @@ struct RemoteGamepadServer::Impl
 
 	mutable std::mutex sessionMutex;
 	std::string pin;
-	std::string token;
-	std::string pairedAddress;
 	std::uint16_t httpPort = 0;
 	std::uint16_t udpPort = 0;
-	bool paired = false;
+	struct PairedDevice
+	{
+		std::string id;
+		std::string token;
+		std::string name;
+		std::int64_t lastConnectedUnix = 0;
+	};
+	std::vector<PairedDevice> pairedDevices;
+	mutable std::mutex activeDeviceMutex;
+	std::string activeDeviceId;
+	std::chrono::steady_clock::time_point activeDeviceLastSeen{};
 
 	mutable std::mutex inputMutex;
 	RemoteGamepadInputState input;
@@ -542,20 +613,100 @@ struct RemoteGamepadServer::Impl
 			if (thread.joinable()) thread.join();
 	}
 
-	bool Authenticate(std::string_view suppliedToken, std::string_view remoteIp) const
+	std::string FindDeviceId(std::string_view suppliedToken) const
 	{
 		std::lock_guard lock(sessionMutex);
-		return paired && !token.empty() && suppliedToken == token && remoteIp == pairedAddress;
+		for (const auto& device : pairedDevices)
+			if (!device.token.empty() && suppliedToken == device.token)
+				return device.id;
+		return {};
 	}
 
-	// UDP is authenticated by the 128-bit session token only. NAT (and the Android
-	// emulator's user-mode network stack) can make the UDP source address differ
-	// from the address seen on the pairing TCP connection, which would silently
-	// drop every control packet. The token is per-session and LAN-only.
-	bool AuthenticateUdp(std::string_view suppliedToken) const
+	bool IsActiveDevice(std::string_view deviceId) const
 	{
-		std::lock_guard lock(sessionMutex);
-		return paired && !token.empty() && suppliedToken == token;
+		std::lock_guard lock(activeDeviceMutex);
+		return !deviceId.empty() && activeDeviceId == deviceId &&
+			activeDeviceLastSeen.time_since_epoch().count() != 0 &&
+			std::chrono::steady_clock::now() - activeDeviceLastSeen <= std::chrono::seconds(2);
+	}
+
+	bool TryClaimActiveDevice(std::string_view deviceId)
+	{
+		if (deviceId.empty())
+			return false;
+		const auto now = std::chrono::steady_clock::now();
+		const auto unixNow = std::chrono::duration_cast<std::chrono::seconds>(
+			std::chrono::system_clock::now().time_since_epoch()).count();
+		bool newlyClaimed = false;
+		{
+			std::lock_guard lock(activeDeviceMutex);
+			const bool expired = activeDeviceLastSeen.time_since_epoch().count() != 0 &&
+				now - activeDeviceLastSeen > std::chrono::seconds(2);
+			// Keep the slot reserved while the active controller is sending input.
+			// A short gap between packets must not let another paired phone take over.
+			if (activeDeviceId.empty() || activeDeviceId == deviceId || expired)
+			{
+				newlyClaimed = activeDeviceId != deviceId || expired;
+				activeDeviceId = std::string(deviceId);
+				activeDeviceLastSeen = now;
+			}
+			else
+				return false;
+		}
+
+		// Persist the last successful connection once per session, not for every
+		// input datagram. This timestamp is shown in the paired-device manager.
+		if (newlyClaimed)
+		{
+			bool updated = false;
+			{
+				std::lock_guard lock(sessionMutex);
+				for (auto& device : pairedDevices)
+				{
+					if (device.id == deviceId)
+					{
+						device.lastConnectedUnix = unixNow;
+						updated = true;
+						break;
+					}
+				}
+			}
+			if (updated)
+				PersistPairedDevices();
+		}
+		return true;
+	}
+
+	bool IsConnected() const
+	{
+		std::lock_guard lock(activeDeviceMutex);
+		if (activeDeviceId.empty() || activeDeviceLastSeen.time_since_epoch().count() == 0 ||
+			std::chrono::steady_clock::now() - activeDeviceLastSeen > std::chrono::seconds(2))
+			return false;
+		std::lock_guard inputLock(inputMutex);
+		return input.connected && std::chrono::steady_clock::now() - lastInput <= kInputTimeout;
+	}
+
+	bool Authenticate(std::string_view suppliedToken, const std::string& remoteIp) const
+	{
+		(void)remoteIp; // Tokens are device-specific and work across DHCP address changes.
+		const auto deviceId = FindDeviceId(suppliedToken);
+		return !deviceId.empty() && IsActiveDevice(deviceId);
+	}
+
+
+	void PersistPairedDevices()
+	{
+		auto configLock = GetConfigHandle().Lock();
+		auto& persisted = GetConfig().remote_gamepad_devices;
+		persisted.clear();
+		{
+			std::lock_guard lock(sessionMutex);
+			persisted.reserve(pairedDevices.size());
+			for (const auto& device : pairedDevices)
+				persisted.push_back({ device.id, device.token, device.name, device.lastConnectedUnix });
+		}
+		GetConfigHandle().Save();
 	}
 
 	void AcceptLoop()
@@ -608,57 +759,64 @@ struct RemoteGamepadServer::Impl
 
 	void HandlePair(const std::shared_ptr<Tcp::socket>& socket, const std::string& remoteIp, const std::string& path)
 	{
+		(void)remoteIp;
 		const std::string suppliedPin = QueryValue(path, "pin");
+		const std::string suppliedDeviceId = QueryValue(path, "device_id");
+		std::string suppliedDeviceName = QueryValue(path, "name");
+		const bool hasSuppliedDeviceName = !suppliedDeviceName.empty();
+		if (!hasSuppliedDeviceName)
+			suppliedDeviceName = "Android GamePad";
+		if (suppliedDeviceName.size() > 96)
+			suppliedDeviceName.resize(96);
 		std::string response;
 		int failureStatus = 0;
 		std::string_view failureReason;
-		std::string_view failureBody;
+		std::string failureBody;
+		bool addedDevice = false;
+		bool changedDeviceName = false;
 		{
 			std::lock_guard lock(sessionMutex);
 			if (suppliedPin != pin || pin.empty())
 			{
 				failureStatus = 403;
 				failureReason = "Forbidden";
-				failureBody = "{\"error\":\"invalid_pairing_pin\"}";
+				failureBody = MakeApiError(ApiReturnCode::InvalidPin, "invalid_pin", "Pairing PIN is incorrect");
 			}
-			else if (paired && pairedAddress != remoteIp)
+			else if (suppliedDeviceId.empty() || suppliedDeviceId.size() > 128)
 			{
-				failureStatus = 409;
-				failureReason = "Conflict";
-				failureBody = "{\"error\":\"already_paired_to_another_device\"}";
+				failureStatus = 400;
+				failureReason = "Bad Request";
+				failureBody = MakeApiError(ApiReturnCode::Unknown, "invalid_device", "Device identity is invalid");
 			}
 			else
 			{
-				paired = true;
-				pairedAddress = remoteIp;
+				auto existing = std::find_if(pairedDevices.begin(), pairedDevices.end(), [&](const auto& device) {
+					return device.id == suppliedDeviceId;
+				});
+				if (existing == pairedDevices.end())
+				{
+					pairedDevices.push_back({ suppliedDeviceId, MakeRandomHex(16), suppliedDeviceName, 0 });
+					existing = std::prev(pairedDevices.end());
+					addedDevice = true;
+				}
+				else if (hasSuppliedDeviceName && existing->name != suppliedDeviceName)
+				{
+					existing->name = suppliedDeviceName;
+					changedDeviceName = true;
+				}
 				response = fmt::format(
-					"{{\"protocol\":\"cemu-remote-gamepad-v1\",\"token\":\"{}\",\"udp_port\":{},\"video_path\":\"/stream\",\"camera_path\":\"/camera-rgb\",\"audio_packet_magic\":\"CMIC\",\"video_format\":\"H264\",\"video_codec\":\"avc1\"}}",
-					token, udpPort);
+					"{{\"return_code\":{},\"status\":\"paired\",\"message\":\"GamePad paired successfully\",\"protocol\":\"cemu-remote-gamepad-v1\",\"token\":\"{}\",\"udp_port\":{},\"video_path\":\"/stream\",\"camera_path\":\"/camera-rgb\",\"audio_packet_magic\":\"CMIC\",\"video_format\":\"H264\",\"video_codec\":\"avc1\"}}",
+					ApiCode(ApiReturnCode::Paired), existing->token, udpPort);
 			}
 		}
 
 		if (failureStatus == 0)
 		{
-			// A pairing request starts a NEW input session. The client restarts
-			// its sequence counter at 0, so keeping the old counter here would
-			// make the server discard every CGP1 packet for minutes.
-			{
-				std::lock_guard lock(inputMutex);
-				haveSequence = false;
-				lastSequence = 0;
-				input = {};
-				lastInput = {};
-			}
-			{
-				std::lock_guard lock(microphoneMutex);
-				microphoneSamples.clear();
-			}
-			{
-				std::lock_guard lock(peerMutex);
-				hasPairedUdpEndpoint = false;
-				rumbleActive = false;
-			}
-			cemuLog_log(LogType::Force, "Remote GamePad: paired with {} (http {}, udp {})", remoteIp, httpPort, udpPort);
+			pairingGeneration.fetch_add(1, std::memory_order_relaxed);
+			if (addedDevice || changedDeviceName)
+				PersistPairedDevices();
+			cemuLog_log(LogType::Force, "Remote GamePad: {} paired device '{}' ({}, http {}, udp {})",
+				addedDevice ? "registered" : "recognized", suppliedDeviceName, suppliedDeviceId, httpPort, udpPort);
 		}
 
 		if (failureStatus != 0)
@@ -669,21 +827,68 @@ struct RemoteGamepadServer::Impl
 		return;
 	}
 
+	void HandleResume(const std::shared_ptr<Tcp::socket>& socket, const std::string& path)
+	{
+		const std::string suppliedDeviceId = QueryValue(path, "device_id");
+		const std::string suppliedToken = QueryValue(path, "token");
+		std::string suppliedDeviceName = QueryValue(path, "name");
+		if (suppliedDeviceName.size() > 96)
+			suppliedDeviceName.resize(96);
+		std::string response;
+		bool valid = false;
+		bool changedDeviceName = false;
+		{
+			std::lock_guard lock(sessionMutex);
+			for (auto& device : pairedDevices)
+			{
+				if (device.id == suppliedDeviceId && device.token == suppliedToken && !suppliedToken.empty())
+				{
+					valid = true;
+					if (!suppliedDeviceName.empty() && device.name != suppliedDeviceName)
+					{
+						device.name = suppliedDeviceName;
+						changedDeviceName = true;
+					}
+					response = fmt::format(
+						"{{\"return_code\":{},\"status\":\"paired\",\"message\":\"GamePad pairing restored\",\"protocol\":\"cemu-remote-gamepad-v1\",\"token\":\"{}\",\"udp_port\":{},\"video_path\":\"/stream\",\"camera_path\":\"/camera-rgb\",\"audio_packet_magic\":\"CMIC\",\"video_format\":\"H264\",\"video_codec\":\"avc1\"}}",
+						ApiCode(ApiReturnCode::Paired), device.token, udpPort);
+					break;
+				}
+			}
+		}
+		if (valid)
+		{
+			if (changedDeviceName)
+				PersistPairedDevices();
+			WriteHttpResponse(*socket, 200, "OK", "application/json", response);
+		}
+		else
+			WriteHttpResponse(*socket, 403, "Forbidden", "application/json",
+				MakeApiError(ApiReturnCode::NotPaired, "not_paired", "This device is not paired with Cemu"));
+		RemoveClient(socket);
+	}
+
 	void HandleStream(const std::shared_ptr<Tcp::socket>& socket, const std::string& remoteIp, const std::string& path)
 	{
+		(void)remoteIp;
 		boost::system::error_code ec;
 
 		const std::string suppliedToken = QueryValue(path, "token");
-		if (!Authenticate(suppliedToken, remoteIp))
+		const auto deviceId = FindDeviceId(suppliedToken);
+		if (deviceId.empty() || !TryClaimActiveDevice(deviceId))
 		{
-			WriteHttpResponse(*socket, 403, "Forbidden", "text/plain", "Not paired\n");
+			if (deviceId.empty())
+				WriteHttpResponse(*socket, 403, "Forbidden", "application/json",
+					MakeApiError(ApiReturnCode::NotPaired, "not_paired", "This device is not paired with Cemu"));
+			else
+				WriteHttpResponse(*socket, 409, "Conflict", "application/json",
+					MakeApiError(ApiReturnCode::AlreadyConnected, "already_connected", "Another GamePad is already connected"));
 			RemoveClient(socket);
 			return;
 		}
 
-		// Only one device can ever be paired, so a new request from the same
-		// peer takes over the previous stream instead of failing with 409.
-		// This is what happens when the phone reconnects after a timeout.
+		// Several phones can be paired, but the stream/input slot is exclusive.
+		// Reconnecting the same device replaces its stale TCP stream.
 		const std::uint64_t myGeneration = streamGeneration.fetch_add(1) + 1;
 		forceKeyFrame.store(true);
 		{
@@ -697,13 +902,16 @@ struct RemoteGamepadServer::Impl
 		}
 		streaming.store(true);
 
-		const std::string headers =
+		const std::string headers = fmt::format(
 			"HTTP/1.1 200 OK\r\n"
 			"Content-Type: multipart/x-mixed-replace; boundary=cemu-frame\r\n"
 			"Cache-Control: no-store, no-cache, must-revalidate\r\n"
 			"Pragma: no-cache\r\n"
+			"X-Cemu-Return-Code: {}\r\n"
+			"X-Cemu-Status: connected\r\n"
 			"Connection: close\r\n"
-			"\r\n";
+			"\r\n",
+			ApiCode(ApiReturnCode::Connected));
 		asio::write(*socket, asio::buffer(headers), ec);
 
 		std::uint64_t lastFrameSerial = 0;
@@ -761,7 +969,9 @@ struct RemoteGamepadServer::Impl
 			lastFrameSerial = serial;
 		}
 
-		// Never clear the flag if a newer client already owns the stream.
+		// Never clear the flag if a newer client already owns the stream. The
+		// active device slot itself is released by the activity timeout, because
+		// input may briefly continue even after a video stream is restarted.
 		if (streamGeneration.load() == myGeneration)
 			streaming.store(false);
 
@@ -869,6 +1079,12 @@ struct RemoteGamepadServer::Impl
 			return;
 		}
 
+		if (method == "GET" && path.starts_with("/resume"))
+		{
+			HandleResume(socket, path);
+			return;
+		}
+
 		if (method == "GET" && path.starts_with("/stream"))
 		{
 			HandleStream(socket, remoteIp, path);
@@ -925,9 +1141,10 @@ struct RemoteGamepadServer::Impl
 		}
 		const std::string remoteIp = sender.address().to_string();
 		const std::string_view suppliedToken(document["token"].GetString(), document["token"].GetStringLength());
-		if (!AuthenticateUdp(suppliedToken))
+		const std::string deviceId = FindDeviceId(suppliedToken);
+		if (deviceId.empty() || !TryClaimActiveDevice(deviceId))
 		{
-			cemuLog_logDebugOnce(LogType::Force, "Remote GamePad: CGP1 with invalid token from {}", remoteIp);
+			cemuLog_logDebugOnce(LogType::Force, "Remote GamePad: CGP1 from {} rejected (invalid token or another device is active)", remoteIp);
 			return;
 		}
 
@@ -1041,7 +1258,7 @@ struct RemoteGamepadServer::Impl
 			else if (size > 36 && std::memcmp(packet.data(), "CMIC", 4) == 0)
 			{
 				const std::string_view suppliedToken(packet.data() + 4, 32);
-					if (!AuthenticateUdp(suppliedToken) || ((size - 36) % sizeof(std::int16_t)) != 0)
+					if (!Authenticate(suppliedToken, remoteIp) || ((size - 36) % sizeof(std::int16_t)) != 0)
 						continue;
 				{
 					std::lock_guard lock(inputMutex);
@@ -1209,7 +1426,14 @@ bool RemoteGamepadServer::Start(PairingInfo& info, std::string& error)
 	impl.httpPort = impl.acceptor.local_endpoint().port();
 	impl.udpPort = impl.udpSocket.local_endpoint().port();
 	impl.pin = MakePairingPin();
-	impl.token = MakeRandomHex(16);
+	{
+		auto configLock = GetConfigHandle().Lock();
+		for (const auto& device : GetConfig().remote_gamepad_devices)
+		{
+			if (!device.device_id.empty() && device.token.size() == 32)
+				impl.pairedDevices.push_back({ device.device_id, device.token, device.name, device.last_connected });
+		}
+	}
 	impl.running.store(true);
 
 	impl.acceptThread = std::thread([&impl]() { impl.AcceptLoop(); });
@@ -1280,7 +1504,151 @@ bool RemoteGamepadServer::IsPaired() const
 	if (!impl)
 		return false;
 	std::lock_guard lock(impl->sessionMutex);
-	return impl->paired;
+	return !impl->pairedDevices.empty();
+}
+
+bool RemoteGamepadServer::IsConnected() const
+{
+	std::shared_ptr<Impl> impl;
+	{ std::lock_guard lock(m_implMutex); impl = m_impl; }
+	return impl && impl->IsConnected();
+}
+
+size_t RemoteGamepadServer::GetPairedDeviceCount() const
+{
+	return GetPairedDevices().size();
+}
+
+std::uint64_t RemoteGamepadServer::GetPairingGeneration() const
+{
+	std::shared_ptr<Impl> impl;
+	{
+		std::lock_guard lock(m_implMutex);
+		impl = m_impl;
+	}
+	return impl ? impl->pairingGeneration.load(std::memory_order_relaxed) : 0;
+}
+
+std::vector<RemoteGamepadServer::PairedDeviceInfo> RemoteGamepadServer::GetPairedDevices() const
+{
+	std::vector<PairedDeviceInfo> devices;
+	std::shared_ptr<Impl> impl;
+	{ std::lock_guard lock(m_implMutex); impl = m_impl; }
+	if (impl)
+	{
+		std::lock_guard lock(impl->sessionMutex);
+		devices.reserve(impl->pairedDevices.size());
+		for (const auto& device : impl->pairedDevices)
+			devices.push_back({ device.id, device.name, device.lastConnectedUnix });
+		return devices;
+	}
+
+	auto configLock = GetConfigHandle().Lock();
+	const auto& persisted = GetConfig().remote_gamepad_devices;
+	devices.reserve(persisted.size());
+	for (const auto& device : persisted)
+		devices.push_back({ device.device_id, device.name, device.last_connected });
+	return devices;
+}
+
+bool RemoteGamepadServer::RemovePairedDevice(const std::string& deviceId)
+{
+	if (deviceId.empty())
+		return false;
+	std::shared_ptr<Impl> impl;
+	{ std::lock_guard lock(m_implMutex); impl = m_impl; }
+	if (impl)
+	{
+		bool removed = false;
+		{
+			std::lock_guard lock(impl->sessionMutex);
+			auto it = std::find_if(impl->pairedDevices.begin(), impl->pairedDevices.end(),
+				[&](const auto& device) { return device.id == deviceId; });
+			if (it != impl->pairedDevices.end())
+			{
+				impl->pairedDevices.erase(it);
+				removed = true;
+			}
+		}
+		if (!removed)
+			return false;
+		bool wasActive = false;
+		{
+			std::lock_guard lock(impl->activeDeviceMutex);
+			if (impl->activeDeviceId == deviceId)
+			{
+				impl->activeDeviceId.clear();
+				impl->activeDeviceLastSeen = {};
+				wasActive = true;
+			}
+		}
+		if (wasActive)
+		{
+			impl->streamGeneration.fetch_add(1);
+			impl->streaming.store(false);
+			impl->SendRumble(false);
+			std::lock_guard lock(impl->inputMutex);
+			impl->input = {};
+			impl->lastInput = {};
+		}
+		impl->PersistPairedDevices();
+		return true;
+	}
+
+	{
+		auto configLock = GetConfigHandle().Lock();
+		auto& devices = GetConfig().remote_gamepad_devices;
+		const auto oldSize = devices.size();
+		std::erase_if(devices, [&](const auto& device) { return device.device_id == deviceId; });
+		if (devices.size() == oldSize)
+			return false;
+	}
+	GetConfigHandle().Save();
+	return true;
+}
+
+void RemoteGamepadServer::ClearPairedDevices()
+{
+	std::shared_ptr<Impl> impl;
+	{ std::lock_guard lock(m_implMutex); impl = m_impl; }
+	if (impl)
+	{
+		{
+			std::lock_guard lock(impl->sessionMutex);
+			impl->pairedDevices.clear();
+		}
+		{
+			std::lock_guard lock(impl->activeDeviceMutex);
+			impl->activeDeviceId.clear();
+			impl->activeDeviceLastSeen = {};
+		}
+		impl->streamGeneration.fetch_add(1);
+		impl->streaming.store(false);
+		impl->SendRumble(false);
+		{
+			std::lock_guard lock(impl->inputMutex);
+			impl->input = {};
+			impl->lastInput = {};
+		}
+	}
+	{
+		auto configLock = GetConfigHandle().Lock();
+		GetConfig().remote_gamepad_devices.clear();
+	}
+	GetConfigHandle().Save();
+}
+
+bool RemoteGamepadServer::GetPairingInfo(PairingInfo& info) const
+{
+	std::shared_ptr<Impl> impl;
+	{ std::lock_guard lock(m_implMutex); impl = m_impl; }
+	if (!impl || !impl->running.load())
+		return false;
+	info.pin = impl->pin;
+	info.address = GetLanAddress(impl->io);
+	info.httpPort = impl->httpPort;
+	info.udpPort = impl->udpPort;
+	return true;
 }
 
 

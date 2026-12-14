@@ -40,6 +40,7 @@ public:
 	EmulatedControllerPtr get_controller(size_t player_index) const;
 	std::shared_ptr<VPADController> get_vpad_controller(size_t index) const;
 	std::shared_ptr<WPADController> get_wpad_controller(size_t index) const;
+	bool was_remote_gamepad_disconnected() const { return m_remote_gamepad_disconnected.load(); }
 	std::pair<size_t, size_t> get_controller_count() const;
 
 	bool is_api_available(InputAPI::Type api) const { return !m_api_available[api].empty(); }
@@ -79,6 +80,8 @@ public:
 
 private:
 	void update_thread();
+	void update_remote_gamepad_state();
+	void set_emulated_controller_player_index(const EmulatedControllerPtr& controller, size_t playerIndex);
 
 	std::thread m_update_thread;
 	std::atomic<bool> m_update_thread_shutdown{false};
@@ -90,6 +93,16 @@ private:
 	std::array<EmulatedControllerPtr, kMaxWPADControllers> m_wpad;
 
 	std::array<bool, kMaxController> m_is_gameprofile_set{};
+
+	// The remote DRC is kept separate from the user's physical controller
+	// profiles. While it is connected, physical player profiles are shifted by
+	// one slot and restored from this snapshot when the session expires.
+	std::shared_ptr<VPADController> m_remote_vpad_controller;
+	std::vector<std::pair<EmulatedControllerPtr, size_t>> m_remote_player_index_snapshot;
+	std::array<bool, kMaxController> m_remote_gameprofile_snapshot{};
+	bool m_remote_players_shifted = false;
+	bool m_remote_gamepad_session_seen = false;
+	std::atomic<bool> m_remote_gamepad_disconnected{false};
 
 	template<std::derived_from<ControllerProviderBase> TProvider>
 	void create_provider()

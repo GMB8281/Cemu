@@ -83,6 +83,10 @@ constexpr int kVideoBitrate = 8000000;
 constexpr int kVideoMaxBitrate = 12000000;
 constexpr size_t kMaxUdpPacketBytes = 1500;
 constexpr auto kInputTimeout = std::chrono::milliseconds(250);
+// Keep the exclusive remote-controller slot reserved during short Wi-Fi
+// interruptions. Input samples are neutralized after kInputTimeout, but the
+// emulated DRC is not reported disconnected until this longer grace expires.
+constexpr auto kConnectionTimeout = std::chrono::seconds(5);
 constexpr auto kCameraTimeout = std::chrono::milliseconds(750);
 // A 60 Hz frame period is 16,666.67 us; a 16,667 us threshold can
 // reject frames at the nominal refresh cadence. Keep a small safety margin.
@@ -627,7 +631,7 @@ struct RemoteGamepadServer::Impl
 		std::lock_guard lock(activeDeviceMutex);
 		return !deviceId.empty() && activeDeviceId == deviceId &&
 			activeDeviceLastSeen.time_since_epoch().count() != 0 &&
-			std::chrono::steady_clock::now() - activeDeviceLastSeen <= std::chrono::seconds(2);
+			std::chrono::steady_clock::now() - activeDeviceLastSeen <= kConnectionTimeout;
 	}
 
 	bool TryClaimActiveDevice(std::string_view deviceId)
@@ -641,7 +645,7 @@ struct RemoteGamepadServer::Impl
 		{
 			std::lock_guard lock(activeDeviceMutex);
 			const bool expired = activeDeviceLastSeen.time_since_epoch().count() != 0 &&
-				now - activeDeviceLastSeen > std::chrono::seconds(2);
+				now - activeDeviceLastSeen > kConnectionTimeout;
 			// Keep the slot reserved while the active controller is sending input.
 			// A short gap between packets must not let another paired phone take over.
 			if (activeDeviceId.empty() || activeDeviceId == deviceId || expired)
@@ -681,10 +685,10 @@ struct RemoteGamepadServer::Impl
 	{
 		std::lock_guard lock(activeDeviceMutex);
 		if (activeDeviceId.empty() || activeDeviceLastSeen.time_since_epoch().count() == 0 ||
-			std::chrono::steady_clock::now() - activeDeviceLastSeen > std::chrono::seconds(2))
+			std::chrono::steady_clock::now() - activeDeviceLastSeen > kConnectionTimeout)
 			return false;
 		std::lock_guard inputLock(inputMutex);
-		return input.connected && std::chrono::steady_clock::now() - lastInput <= kInputTimeout;
+		return input.connected && std::chrono::steady_clock::now() - lastInput <= kConnectionTimeout;
 	}
 
 	bool Authenticate(std::string_view suppliedToken, const std::string& remoteIp) const

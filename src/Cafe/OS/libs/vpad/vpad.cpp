@@ -7,7 +7,6 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "input/InputManager.h"
 #include "WindowSystem.h"
-#include "util/RemoteGamepad/RemoteGamepadServer.h"
 
 #ifdef PUBLIC_RELASE
 #define vpadbreak() 
@@ -232,21 +231,14 @@ namespace vpad
 
 		auto controller = InputManager::instance().get_vpad_controller(channel);
 
-		// The remote GamePad drives player 1. Resolve it by player index so it works
-		// even if the emulated GamePad ended up in the second VPAD slot.
-		if (channel == 0 && RemoteGamepadServer::Get().IsConnected())
-		{
-			if (const auto playerOne = InputManager::instance().get_controller(0))
-			{
-				if (const auto vpad = std::dynamic_pointer_cast<VPADController>(playerOne))
-					controller = vpad;
-			}
-		}
-
 		if (!controller)
 		{
-			// most games expect the Wii U GamePad to be connected, so even if the user has not set it up we should still return empty samples for channel 0
-			if (channel != 0)
+			// Before a remote GamePad has ever connected, keep the historical
+			// empty-channel-0 behavior for compatibility with titles that expect
+			// VPADRead to return a sample. Once a remote session has disconnected,
+			// report the missing DRC explicitly instead of pretending it is still
+			// connected.
+			if (channel != 0 || InputManager::instance().was_remote_gamepad_disconnected())
 			{
 				if (error)
 					*error = VPAD_READ_ERR_NO_CONTROLLER;

@@ -19,6 +19,9 @@
 #include "input/api/Keyboard/KeyboardControllerProvider.h"
 #include "input/api/DSU/DSUControllerProvider.h"
 #include "input/api/GameCube/GameCubeControllerProvider.h"
+#if HAS_WIIMOTE
+#include "input/api/Wiimote/NativeWiimoteController.h"
+#endif
 
 #include "config/ActiveSettings.h"
 #include "config/CemuConfig.h"
@@ -495,10 +498,27 @@ EmulatedControllerPtr InputManager::delete_controller(size_t player_index, bool 
 
 std::shared_ptr<VPADController> InputManager::get_vpad_controller(size_t index) const
 {
+	std::shared_lock lock(m_mutex);
+	if (m_remote_players_shifted)
+	{
+		if (index == 0)
+			return m_remote_vpad_controller;
+		// A physical VPAD configured for Player 1 moves to channel 1 while the
+		// remote DRC occupies channel 0. Cemu's emulated VPAD API exposes only
+		// two channels, so additional physical VPAD profiles remain constrained
+		// by that existing platform limit.
+		if (index == 1)
+		{
+			for (const auto& pad : m_vpad)
+			{
+				if (pad && pad->player_index() == 1)
+					return std::dynamic_pointer_cast<VPADController>(pad);
+			}
+		}
+		return {};
+	}
 	if (index >= m_vpad.size())
 		return {};
-
-	std::shared_lock lock(m_mutex);
 	return std::dynamic_pointer_cast<VPADController>(m_vpad[index]);
 }
 
@@ -732,55 +752,92 @@ std::optional<glm::ivec2> InputManager::get_right_down_mouse_info(bool* is_pad)
 }
 
 
-// The remote GamePad temporarily replaces player 1's emulated controller with
-// a VPAD. Keep the configured controller alive so it can be restored when the
-// remote device disconnects. Pairing alone must never change the active input.
-static void EnsureRemoteGamepadIsPlayerOne()
+void InputManager::set_emulated_controller_player_index(const EmulatedControllerPtr& controller, size_t playerIndex)
 {
-	static EmulatedControllerPtr s_fallbackController;
-	static EmulatedControllerPtr s_remoteController;
-	static auto s_lastCheck = std::chrono::steady_clock::time_point{};
-	const auto now = std::chrono::steady_clock::now();
-	if ((now - s_lastCheck) < std::chrono::milliseconds(500))
+	if (!controller)
 		return;
-	s_lastCheck = now;
-
-	// never fight the user while the input configuration window is open
-	if (WindowSystem::InputConfigWindowHasFocus())
-		return;
-
-	auto& instance = InputManager::instance();
-	const auto playerOne = instance.get_controller(0);
-	if (RemoteGamepadServer::Get().IsConnected())
+	controller->m_player_index = playerIndex;
+#if HAS_WIIMOTE
+	for (const auto& physicalController : controller->get_controllers())
 	{
-		if (playerOne && playerOne->type() == EmulatedController::Type::VPAD)
-			return;
-
-		// If another controller was configured for player 1, hold its full
-		// emulated-controller profile for restoration on disconnect.
-		auto remoteController = ControllerFactory::CreateEmulatedController(0, EmulatedController::Type::VPAD);
-		s_fallbackController = instance.set_controller(remoteController);
-		s_remoteController = std::move(remoteController);
-		cemuLog_log(LogType::Force, "Remote GamePad: temporarily using Wii U GamePad as player 1 controller");
-		return;
+		if (const auto wiimote = std::dynamic_pointer_cast<NativeWiimoteController>(physicalController))
+			wiimote->set_player_index(playerIndex);
 	}
-
-	if (!s_remoteController)
-		return;
-
-	// Only restore if player 1 is still the temporary remote controller. This
-	// avoids overwriting a deliberate controller change made by the user.
-	if (instance.get_controller(0) == s_remoteController && GetConfig().remote_gamepad_fallback)
-	{
-		if (s_fallbackController)
-			instance.set_controller(s_fallbackController);
-		else
-			instance.delete_controller(0);
-		cemuLog_log(LogType::Force, "Remote GamePad: restored player 1 fallback input");
-	}
-	s_fallbackController.reset();
-	s_remoteController.reset();
+#endif
 }
+
+// Keep the remote DRC as a dedicated controller instead of replacing Player 1's
+// configured controller. This lets every physical profile move down one player
+// while the remote GamePad occupies Player 1, then return to its original slot.
+void InputManager::update_remote_gamepad_state()
+{
+	const bool remoteConnected = RemoteGamepadServer::Get().IsConnected();
+	// Temporarily suspend the shift while the user is editing input profiles.
+	// This keeps the configuration UI showing the user's normal player slots;
+	// the shift is reapplied when the window closes and a remote session remains
+	// active.
+	const bool shouldShiftPlayers = remoteConnected && !WindowSystem::InputConfigWindowHasFocus();
+
+	std::unique_lock lock(m_mutex);
+	if (remoteConnected)
+	{
+		m_remote_gamepad_session_seen = true;
+		m_remote_gamepad_disconnected.store(false);
+	}
+
+	if (shouldShiftPlayers && !m_remote_players_shifted)
+	{
+		m_remote_player_index_snapshot.clear();
+		for (const auto& controller : m_vpad)
+		{
+			if (!controller)
+				continue;
+			m_remote_player_index_snapshot.emplace_back(controller, controller->m_player_index);
+			if (controller->m_player_index >= kMaxController - 1)
+				cemuLog_log(LogType::Force, "Remote GamePad: Player 8 is temporarily moved outside the supported player range while the remote DRC occupies Player 1");
+			set_emulated_controller_player_index(controller, controller->m_player_index + 1);
+		}
+		for (const auto& controller : m_wpad)
+		{
+			if (!controller)
+				continue;
+			m_remote_player_index_snapshot.emplace_back(controller, controller->m_player_index);
+			if (controller->m_player_index >= kMaxController - 1)
+				cemuLog_log(LogType::Force, "Remote GamePad: Player 8 is temporarily moved outside the supported player range while the remote DRC occupies Player 1");
+			set_emulated_controller_player_index(controller, controller->m_player_index + 1);
+		}
+		m_remote_gameprofile_snapshot = m_is_gameprofile_set;
+		for (size_t i = kMaxController - 1; i > 0; --i)
+			m_is_gameprofile_set[i] = m_is_gameprofile_set[i - 1];
+		m_is_gameprofile_set[0] = false;
+
+		m_remote_vpad_controller = std::make_shared<VPADController>(0);
+		m_remote_players_shifted = true;
+		cemuLog_log(LogType::Force, "Remote GamePad: connected; physical player profiles shifted down one slot");
+	}
+	else if (!shouldShiftPlayers && m_remote_players_shifted)
+	{
+		for (const auto& [controller, originalPlayerIndex] : m_remote_player_index_snapshot)
+		{
+			set_emulated_controller_player_index(controller, originalPlayerIndex);
+		}
+		m_is_gameprofile_set = m_remote_gameprofile_snapshot;
+		m_remote_player_index_snapshot.clear();
+		m_remote_vpad_controller.reset();
+		m_remote_players_shifted = false;
+		if (remoteConnected)
+			cemuLog_log(LogType::Force, "Remote GamePad: player profile shift suspended while the input configuration window is open");
+		else
+			cemuLog_log(LogType::Force, "Remote GamePad: disconnected; physical player profiles restored");
+	}
+
+	if (!remoteConnected && m_remote_gamepad_session_seen)
+	{
+		m_remote_gamepad_session_seen = false;
+		m_remote_gamepad_disconnected.store(true);
+	}
+}
+
 
 
 void InputManager::update_thread()
@@ -788,10 +845,14 @@ void InputManager::update_thread()
 	SetThreadName("Input_update");
 	while (!m_update_thread_shutdown.load(std::memory_order::relaxed))
 	{
-		// Must run without m_mutex held: set_controller() locks it exclusively.
-		EnsureRemoteGamepadIsPlayerOne();
+		// The server reports the session disconnected only after its five-second
+		// grace period. Keep profile movement on the input thread so the arrays
+		// and player indices change atomically with respect to readers.
+		update_remote_gamepad_state();
 
 		std::shared_lock lock(m_mutex);
+		if (m_remote_vpad_controller)
+			m_remote_vpad_controller->update();
 		for (auto& pad : m_vpad)
 		{
 			if (pad)
@@ -817,6 +878,21 @@ void InputManager::Shutdown()
     if (m_update_thread.joinable())
     {
         m_update_thread.join();
+    }
+
+    {
+        std::unique_lock lock(m_mutex);
+        if (m_remote_players_shifted)
+        {
+            for (const auto& [controller, originalPlayerIndex] : m_remote_player_index_snapshot)
+                set_emulated_controller_player_index(controller, originalPlayerIndex);
+            m_is_gameprofile_set = m_remote_gameprofile_snapshot;
+        }
+        m_remote_player_index_snapshot.clear();
+        m_remote_vpad_controller.reset();
+        m_remote_players_shifted = false;
+        m_remote_gamepad_session_seen = false;
+        m_remote_gamepad_disconnected.store(false);
     }
 
     for (auto& pad : m_vpad) pad.reset();

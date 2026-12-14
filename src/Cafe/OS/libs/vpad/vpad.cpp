@@ -7,6 +7,7 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Alarm.h"
 #include "input/InputManager.h"
 #include "WindowSystem.h"
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
 
 #ifdef PUBLIC_RELASE
 #define vpadbreak() 
@@ -217,13 +218,6 @@ namespace vpad
 
 	sint32 VPADRead(sint32 channel, VPADStatus* status, uint32 length, sint32be* error) 
 	{
-		//printf("VPADRead(%d,0x%08X,%d,0x%08x)\n", hCPU->gpr[3], hCPU->gpr[4], hCPU->gpr[5], hCPU->gpr[6]);
-		/*ppcDefineParamU32(channel, 0);
-		ppcDefineParamStructPtr(status, VPADStatus_t, 1);
-		ppcDefineParamU32(length, 2);
-		ppcDefineParamPtr(error, uint32be, 3);
-		cemuLog_log(LogType::InputAPI, "VPADRead({}, _, {})", channel, length);*/
-	
 		// default init which should be always set
 		memset(status, 0x00, sizeof(VPADStatus_t));
 
@@ -236,11 +230,23 @@ namespace vpad
 		status->tpProcessed1.validity = VPAD_TP_VALIDITY_INVALID_XY;
 		status->tpProcessed2.validity = VPAD_TP_VALIDITY_INVALID_XY;
 
-		const auto controller = InputManager::instance().get_vpad_controller(channel);
+		auto controller = InputManager::instance().get_vpad_controller(channel);
+
+		// The remote GamePad drives player 1. Resolve it by player index so it works
+		// even if the emulated GamePad ended up in the second VPAD slot.
+		if (channel == 0 && RemoteGamepadServer::Get().IsPaired())
+		{
+			if (const auto playerOne = InputManager::instance().get_controller(0))
+			{
+				if (const auto vpad = std::dynamic_pointer_cast<VPADController>(playerOne))
+					controller = vpad;
+			}
+		}
+
 		if (!controller)
 		{
 			// most games expect the Wii U GamePad to be connected, so even if the user has not set it up we should still return empty samples for channel 0
-			if(channel != 0)
+			if (channel != 0)
 			{
 				if (error)
 					*error = VPAD_READ_ERR_NO_CONTROLLER;

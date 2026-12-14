@@ -153,6 +153,7 @@ target_include_directories(CemuWxGui PUBLIC ${RAPIDJSON_INCLUDE_DIRS})
 
 target_link_libraries(CemuWxGui PRIVATE
   CemuCommon
+  CemuUtil
   CemuResource
   libzip::zip
   ZArchive::zarchive

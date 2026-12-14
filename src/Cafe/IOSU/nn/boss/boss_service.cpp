@@ -1253,8 +1253,10 @@ namespace iosu::boss
 			}
 			else
 			{
-				cemuLog_logDebug(LogType::Force, "IOSU-Boss: Unhandled storage kind {}", static_cast<uint32>(storageKind));
-				cemu_assert_unimplemented();
+				// RawDl storage is not backed by Cemu's local FAD database. Report
+				// it as absent instead of asserting in the IOSU service thread.
+				storageExists = false;
+				cemuLog_logDebug(LogType::Force, "IOSU-Boss: StorageExist requested unsupported storage kind {}", static_cast<uint32>(storageKind));
 			}
 			serviceCall.WriteResponse<uint8be>(storageExists ? 1 : 0);
 			return RESULT_SUCCESS;
@@ -1266,25 +1268,46 @@ namespace iosu::boss
 			if (!persistentId)
 				return RESULT_C0203880;
 			DirectoryName directoryName = serviceCall.ReadParameter<DirectoryName>();
-			uint32 ukn = serviceCall.ReadParameter<uint32be>();
-			cemu_assert_debug(ukn == 0);
+			const StorageKind storageKind = serviceCall.ReadParameter<betype<StorageKind>>();
 			IPCServiceCall::UnalignedBuffer dataListOutputBuffer = serviceCall.ReadUnalignedOutputBufferInfo();
-			uint32 startOffset = serviceCall.ReadParameter<uint32be>(); // guessed
-			cemu_assert_debug(startOffset == 0); // todo - implement offset
-			size_t dataListSize = dataListOutputBuffer.GetSize() / sizeof(DataName);
+			const uint32 startIndex = serviceCall.ReadParameter<uint32be>();
+			const size_t outputCapacity = dataListOutputBuffer.GetSize() / sizeof(DataName);
 			std::vector<DataName> dataListTmp;
 			uint64 titleId = CafeSystem::GetForegroundTitleId();
-			// open FAD database
-			TaskId taskId(directoryName.name2.c_str());
-			nnResult r = m_fadDb.Load(taskId, titleId, persistentId);
-			if (NN_RESULT_IS_FAILURE(r))
-				return r;
-			m_fadDb.GetDataList(dataListTmp);
-			if (dataListTmp.size() > dataListSize)
-				dataListTmp.resize(dataListSize);
-			// write to output
-			dataListOutputBuffer.WriteData(dataListTmp.data(), dataListTmp.size() * sizeof(DataName));
-			serviceCall.WriteResponse<uint32be>((uint32)dataListTmp.size());
+
+			// StorageGetDataList receives a StorageKind and a starting index. The
+			// Wii U Menu can request RawDl storage as well as Nbdl; RawDl is not
+			// implemented by Cemu yet, but it must not terminate the IOSU service
+			// thread with a debug assertion.
+			if (storageKind == StorageKind::StorageNbdl)
+			{
+				TaskId taskId(directoryName.name2.c_str());
+				nnResult r = m_fadDb.Load(taskId, titleId, persistentId);
+				if (NN_RESULT_IS_FAILURE(r))
+					return r;
+				m_fadDb.GetDataList(dataListTmp);
+			}
+			else if (storageKind == StorageKind::StorageRawDl)
+			{
+				// RawDl has no backing-store implementation in Cemu. Return an
+				// empty, successful page, which is how an empty storage is exposed.
+				cemuLog_logDebug(LogType::Force, "IOSU-Boss: StorageGetDataList requested RawDl storage (not implemented)");
+			}
+			else
+			{
+				cemuLog_log(LogType::Force, "IOSU-Boss: StorageGetDataList received unknown storage kind {}", static_cast<uint32>(storageKind));
+				serviceCall.WriteResponse<uint32be>(0);
+				serviceCall.WriteResponse<uint8be>(0);
+				return RESULT_SUCCESS;
+			}
+
+			// startIndex is a page offset into the ordered FAD data list. Clamp
+			// it before calculating the span to avoid unsigned underflow.
+			const size_t first = std::min<size_t>(startIndex, dataListTmp.size());
+			const size_t count = std::min(outputCapacity, dataListTmp.size() - first);
+			if (count != 0)
+				dataListOutputBuffer.WriteData(dataListTmp.data() + first, count * sizeof(DataName));
+			serviceCall.WriteResponse<uint32be>(static_cast<uint32>(count));
 			serviceCall.WriteResponse<uint8be>(1); // extra byte to indicate success or failure
 			return RESULT_SUCCESS;
 		}

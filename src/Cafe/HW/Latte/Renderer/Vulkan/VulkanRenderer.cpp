@@ -1,3 +1,4 @@
+
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/VulkanAPI.h"
 #include "Cafe/HW/Latte/Renderer/Vulkan/LatteTextureVk.h"
@@ -22,6 +23,7 @@
 #include "util/helpers/helpers.h"
 #include "util/helpers/StringHelpers.h"
 
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
 #include "config/ActiveSettings.h"
 #include "config/CemuConfig.h"
 #include "WindowSystem.h"
@@ -33,7 +35,9 @@
 
 #include "Cafe/HW/Latte/Core/LatteTiming.h" // vsync control
 
+#include <utility>
 #include <cstdint>
+#include <cstring>
 #include <glslang/Public/ShaderLang.h>
 
 #ifndef VK_API_VERSION_MAJOR
@@ -933,6 +937,13 @@ VulkanRenderer::~VulkanRenderer()
 	// delete null objects
 	DeleteNullObjects();
 
+// Remote GamePad readback resources remain mapped and are reused for the
+// lifetime of the Vulkan renderer. The device is idle here, so it is safe to
+// release all slots and the scaling image.
+for (auto& slot : m_remoteVideoReadbackSlots)
+	ReleaseRemoteReadbackSlot(slot);
+ReleaseRemoteCaptureImage();
+
 	// delete buffers
 	memoryManager->DeleteBuffer(m_uniformVarBuffer, m_uniformVarBufferMemory);
 	memoryManager->DeleteBuffer(m_textureReadbackBuffer, m_textureReadbackBufferMemory);
@@ -1045,28 +1056,264 @@ bool VulkanRenderer::IsPadWindowActive()
 	return IsSwapchainInfoValid(false);
 }
 
-void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool padView)
+void VulkanRenderer::ReleaseRemoteCaptureImage()
 {
-	if (!m_screenshot_requested && m_screenshot_state == ScreenshotState::None)
-		return;
+	if (m_remoteVideoCaptureImage != VK_NULL_HANDLE)
+		vkDestroyImage(m_logicalDevice, m_remoteVideoCaptureImage, nullptr);
+	if (m_remoteVideoCaptureImageMemory != VK_NULL_HANDLE)
+		vkFreeMemory(m_logicalDevice, m_remoteVideoCaptureImageMemory, nullptr);
+	m_remoteVideoCaptureImage = VK_NULL_HANDLE;
+	m_remoteVideoCaptureImageMemory = VK_NULL_HANDLE;
+	m_remoteVideoCaptureImageFormat = VK_FORMAT_UNDEFINED;
+	m_remoteVideoCaptureImageInitialized = false;
+}
 
-	if (IsSwapchainInfoValid(false))
+void VulkanRenderer::ReleaseRemoteReadbackSlot(RemoteVideoReadbackSlot& slot)
+{
+	if (slot.mapped && slot.memory != VK_NULL_HANDLE)
+		vkUnmapMemory(m_logicalDevice, slot.memory);
+	if (slot.buffer != VK_NULL_HANDLE)
+		vkDestroyBuffer(m_logicalDevice, slot.buffer, nullptr);
+	if (slot.memory != VK_NULL_HANDLE)
+		vkFreeMemory(m_logicalDevice, slot.memory, nullptr);
+	slot = {};
+}
+
+bool VulkanRenderer::EnsureRemoteReadbackSlots(VkDeviceSize remoteBytes)
+{
+	// Staging memory is host-visible/coherent and remains mapped. Six slots
+	// absorb up to ~100 ms of GPU readback latency at 60 Hz without forcing
+	// the renderer to wait for a slot to become reusable.
+	auto createStagingBuffer = [this, remoteBytes](VkBuffer& buffer, VkDeviceMemory& memory)
 	{
-		// we already took a pad view screenshow and want a main window screenshot
-		if (m_screenshot_state == ScreenshotState::Main && padView)
-			return;
+		if (memoryManager->CreateBuffer(remoteBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+			buffer, memory))
+			return true;
+		// CreateBuffer destroys its VkBuffer on failure, but older versions
+		// may leave an allocated VkDeviceMemory behind after bind failure.
+		if (memory != VK_NULL_HANDLE)
+			vkFreeMemory(m_logicalDevice, memory, nullptr);
+		buffer = VK_NULL_HANDLE;
+		memory = VK_NULL_HANDLE;
+		return memoryManager->CreateBuffer(remoteBytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+			buffer, memory);
+	};
+	for (auto& slot : m_remoteVideoReadbackSlots)
+	{
+		if (slot.buffer != VK_NULL_HANDLE)
+			continue;
+		VkBuffer stagingBuffer = VK_NULL_HANDLE;
+		VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+		if (!createStagingBuffer(stagingBuffer, stagingMemory))
+		{
+			if (stagingMemory != VK_NULL_HANDLE)
+				vkFreeMemory(m_logicalDevice, stagingMemory, nullptr);
+			cemuLog_log(LogType::Force, "Remote GamePad: failed to create persistent Vulkan readback buffer");
+			return false;
+		}
+		slot.buffer = stagingBuffer;
+		slot.memory = stagingMemory;
+		void* mapped = nullptr;
+		if (vkMapMemory(m_logicalDevice, slot.memory, 0, remoteBytes, 0, &mapped) != VK_SUCCESS)
+		{
+			ReleaseRemoteReadbackSlot(slot);
+			cemuLog_log(LogType::Force, "Remote GamePad: failed to map persistent Vulkan readback buffer");
+			return false;
+		}
+		slot.mapped = static_cast<uint8*>(mapped);
+	}
+	return true;
+}
 
-		if (m_screenshot_state == ScreenshotState::Pad && !padView)
-			return;
-
-		// remember which screenshot is left to take
-		if (m_screenshot_state == ScreenshotState::None)
-			m_screenshot_state = padView ? ScreenshotState::Main : ScreenshotState::Pad;
-		else
-			m_screenshot_state = ScreenshotState::None;
+// Asynchronous DRC capture for the remote GamePad stream. Persistent staging
+// buffers keep the render thread from waiting on a CPU read every frame; the
+// only synchronous wait left is the uncommon DRC pixel-format transition.
+// Screenshots keep the separate synchronous path in HandleScreenshotRequest
+// because they are infrequent and need their exact original dimensions.
+void VulkanRenderer::HandleRemoteVideoCapture(LatteTextureViewVk* texViewVk, LatteTextureVk* baseImageTex,
+	VkImage baseImage, VkImageSubresourceLayers sourceLayers, int sourceWidth, int sourceHeight)
+{
+	constexpr int remoteWidth = RemoteGamepad::kVideoWidth;
+	constexpr int remoteHeight = RemoteGamepad::kVideoHeight;
+	constexpr VkDeviceSize remoteBytes = static_cast<VkDeviceSize>(remoteWidth) * remoteHeight * 4;
+	const VkFormat remoteCaptureFormat = LatteGPUState.drcBufferUsesSRGB
+		? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+	// When the DRC surface is already RGBA8 at native resolution, copy it
+	// straight to the staging buffer. Blitting through an intermediate image
+	// would add a GPU pass with no resize or format conversion to perform.
+	const bool directCopy = sourceWidth == remoteWidth && sourceHeight == remoteHeight &&
+		baseImageTex->GetFormat() == remoteCaptureFormat;
+	if (!directCopy)
+	{
+		// The DRC can change between linear and sRGB render-target formats.
+		// Wait only on this uncommon transition before replacing the persistent
+		// scaling image; do not stall the normal per-frame capture path.
+		if (m_remoteVideoCaptureImage != VK_NULL_HANDLE &&
+			m_remoteVideoCaptureImageFormat != remoteCaptureFormat)
+		{
+			SubmitCommandBuffer();
+			WaitDeviceIdle();
+			ReleaseRemoteCaptureImage();
+		}
+		if (m_remoteVideoCaptureImage == VK_NULL_HANDLE)
+		{
+			VkImageCreateInfo imageInfo{};
+			imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+			imageInfo.format = remoteCaptureFormat;
+			imageInfo.extent = { remoteWidth, remoteHeight, 1 };
+			imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+			imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+			imageInfo.arrayLayers = 1;
+			imageInfo.mipLevels = 1;
+			imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+			imageInfo.imageType = VK_IMAGE_TYPE_2D;
+			imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+			imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+			if (vkCreateImage(m_logicalDevice, &imageInfo, nullptr, &m_remoteVideoCaptureImage) != VK_SUCCESS)
+			{
+				cemuLog_log(LogType::Force, "Remote GamePad: failed to create persistent Vulkan capture image");
+				return;
+			}
+			m_remoteVideoCaptureImageFormat = remoteCaptureFormat;
+			VkMemoryRequirements requirements{};
+			vkGetImageMemoryRequirements(m_logicalDevice, m_remoteVideoCaptureImage, &requirements);
+			VkMemoryAllocateInfo allocation{};
+			allocation.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+			allocation.allocationSize = requirements.size;
+			if (!memoryManager->FindMemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, allocation.memoryTypeIndex) ||
+				vkAllocateMemory(m_logicalDevice, &allocation, nullptr, &m_remoteVideoCaptureImageMemory) != VK_SUCCESS ||
+				vkBindImageMemory(m_logicalDevice, m_remoteVideoCaptureImage, m_remoteVideoCaptureImageMemory, 0) != VK_SUCCESS)
+			{
+				ReleaseRemoteCaptureImage();
+				cemuLog_log(LogType::Force, "Remote GamePad: failed to allocate persistent Vulkan capture image memory");
+				return;
+			}
+		}
+	}
+	if (!EnsureRemoteReadbackSlots(remoteBytes))
+		return;
+	// Consume the newest completed readback only. A slow GPU may complete
+	// several slots together; sending old frames would increase latency, so
+	// keep the freshest one and release the older completed slots.
+	RemoteVideoReadbackSlot* newestCompleted = nullptr;
+	for (auto& slot : m_remoteVideoReadbackSlots)
+	{
+		if (!slot.pending || !HasCommandBufferFinished(slot.commandBufferId))
+			continue;
+		if (!newestCompleted || slot.frameSequence > newestCompleted->frameSequence)
+			newestCompleted = &slot;
+	}
+	if (newestCompleted)
+	{
+		// Keep the native RGBA8 readback intact. The encoder worker converts
+		// RGBA directly to I420 with libyuv SIMD; this avoids a slow per-pixel
+		// CPU RGBA->RGB loop on the Vulkan render thread.
+		std::vector<uint8> rgba(static_cast<size_t>(remoteBytes));
+		std::memcpy(rgba.data(), newestCompleted->mapped, static_cast<size_t>(remoteBytes));
+		for (auto& slot : m_remoteVideoReadbackSlots)
+			if (slot.pending && HasCommandBufferFinished(slot.commandBufferId))
+				slot.pending = false; // discard older completed captures
+		RemoteGamepadServer::Get().SubmitVideoFrameRGBA(std::move(rgba), remoteWidth, remoteHeight);
+	}
+	RemoteVideoReadbackSlot* readback = nullptr;
+	for (size_t n = 0; n < m_remoteVideoReadbackSlots.size(); ++n)
+	{
+		const size_t index = (m_remoteVideoReadbackNextSlot + n) % m_remoteVideoReadbackSlots.size();
+		auto& candidate = m_remoteVideoReadbackSlots[index];
+		if (!candidate.pending && candidate.mapped)
+		{
+			readback = &candidate;
+			m_remoteVideoReadbackNextSlot = (index + 1) % m_remoteVideoReadbackSlots.size();
+			break;
+		}
+	}
+	if (!readback)
+		return; // all readback slots are still owned by the GPU
+	VkBufferImageCopy copy{};
+	copy.bufferOffset = 0;
+	copy.bufferRowLength = remoteWidth;
+	copy.bufferImageHeight = remoteHeight;
+	copy.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	copy.imageSubresource.mipLevel = 0;
+	copy.imageSubresource.baseArrayLayer = directCopy ? texViewVk->firstSlice : 0;
+	copy.imageSubresource.layerCount = 1;
+	copy.imageExtent = { remoteWidth, remoteHeight, 1 };
+	if (directCopy)
+	{
+		barrier_image<IMAGE_WRITE | TRANSFER_WRITE, TRANSFER_READ>(baseImageTex, sourceLayers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, baseImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			readback->buffer, 1, &copy);
+		barrier_image<TRANSFER_READ, TRANSFER_WRITE | IMAGE_WRITE>(baseImageTex, sourceLayers, baseImageTex->GetDefaultLayout());
 	}
 	else
-		m_screenshot_state = ScreenshotState::None;
+	{
+		VkFormatProperties sourceProperties{};
+		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, baseImageTex->GetFormat(), &sourceProperties);
+		VkFormatProperties destinationProperties{};
+		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, remoteCaptureFormat, &destinationProperties);
+		if ((sourceProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) == 0 ||
+			(destinationProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) == 0)
+		{
+			cemuLog_logDebugOnce(LogType::Force, "Remote GamePad: Vulkan device cannot blit the DRC surface for streaming");
+			return;
+		}
+		VkImageSubresourceRange remoteRange{};
+		remoteRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		remoteRange.baseMipLevel = 0;
+		remoteRange.levelCount = 1;
+		remoteRange.baseArrayLayer = 0;
+		remoteRange.layerCount = 1;
+		barrier_image<IMAGE_WRITE | TRANSFER_WRITE, TRANSFER_READ>(baseImageTex, sourceLayers, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		barrier_image<TRANSFER_READ, TRANSFER_WRITE>(m_remoteVideoCaptureImage, remoteRange,
+			m_remoteVideoCaptureImageInitialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		VkImageBlit blit{};
+		blit.srcSubresource = sourceLayers;
+		blit.srcOffsets[1] = { sourceWidth, sourceHeight, 1 };
+		blit.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+		blit.dstSubresource.mipLevel = 0;
+		blit.dstSubresource.baseArrayLayer = 0;
+		blit.dstSubresource.layerCount = 1;
+		blit.dstOffsets[1] = { remoteWidth, remoteHeight, 1 };
+		// NEAREST is valid for every format that supports BLIT_SRC; LINEAR is
+		// optional and caused validation errors on some Mesa/AMD formats.
+		vkCmdBlitImage(m_state.currentCommandBuffer, baseImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			m_remoteVideoCaptureImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+		barrier_image<TRANSFER_WRITE, TRANSFER_READ>(m_remoteVideoCaptureImage, remoteRange,
+			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+		barrier_image<TRANSFER_READ, TRANSFER_WRITE | IMAGE_WRITE>(baseImageTex, sourceLayers, baseImageTex->GetDefaultLayout());
+		m_remoteVideoCaptureImageInitialized = true;
+		vkCmdCopyImageToBuffer(m_state.currentCommandBuffer, m_remoteVideoCaptureImage, VK_IMAGE_LAYOUT_GENERAL,
+			readback->buffer, 1, &copy);
+	}
+	VkBufferMemoryBarrier hostReadBarrier{};
+	hostReadBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+	hostReadBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+	hostReadBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+	hostReadBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	hostReadBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	hostReadBarrier.buffer = readback->buffer;
+	hostReadBarrier.offset = 0;
+	hostReadBarrier.size = remoteBytes;
+	vkCmdPipelineBarrier(m_state.currentCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+		0, 0, nullptr, 1, &hostReadBarrier, 0, nullptr);
+	readback->commandBufferId = GetCurrentCommandBufferId();
+	readback->frameSequence = ++m_remoteVideoCaptureSequence;
+	readback->pending = true;
+	// Let the normal renderer submit this work with the next batch instead of
+	// flushing a command buffer solely for each GamePad frame.
+	RequestSubmitSoon();
+}
+
+void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool padView)
+{
+	const bool remoteWantsFrame = padView && RemoteGamepadServer::Get().WantsVideoFrame();
+	bool screenshotCapture = false;
+	bool remoteCapture = false;
+	if (!BeginCaptureRequest(padView, IsSwapchainInfoValid(false), remoteWantsFrame, screenshotCapture, remoteCapture))
+		return;
 
 	auto texViewVk = (LatteTextureViewVk*)texView;
 	auto baseImageTex = texViewVk->GetBaseImage();
@@ -1079,6 +1326,11 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 
 	int width, height;
 	baseImageTex->GetEffectiveSize(width, height, 0);
+	VkImageSubresourceLayers sourceLayers{};
+	sourceLayers.aspectMask = baseImageTex->GetImageAspect();
+	sourceLayers.mipLevel = 0;
+	sourceLayers.baseArrayLayer = texViewVk->firstSlice;
+	sourceLayers.layerCount = 1;
 
 	VkImage image = nullptr;
 	VkDeviceMemory imageMemory = nullptr;
@@ -1089,8 +1341,17 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 		return;
 	}
 
+if (remoteCapture && !screenshotCapture)
+{
+	HandleRemoteVideoCapture(texViewVk, baseImageTex, baseImage, sourceLayers, width, height);
+	return;
+}
+
 	auto format = baseImageTex->GetFormat();
-	if (format != VK_FORMAT_R8G8B8A8_UNORM && format != VK_FORMAT_R8G8B8A8_SRGB && format != VK_FORMAT_R8G8B8_UNORM && format != VK_FORMAT_R8G8B8_SNORM)
+	const bool supportedRgbFormat =
+		format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_R8G8B8A8_SRGB ||
+		format == VK_FORMAT_R8G8B8_UNORM || format == VK_FORMAT_R8G8B8_SNORM;
+	if (!supportedRgbFormat)
 	{
 		VkFormatProperties formatProps;
 		vkGetPhysicalDeviceFormatProperties(m_physicalDevice, format, &formatProps);
@@ -1112,7 +1373,11 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 		VkImageCreateInfo imageInfo{};
 		imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
 		imageInfo.format = blitFormat;
-		imageInfo.extent = {(uint32)width, (uint32)height, 1};
+		imageInfo.extent = {
+			static_cast<uint32>(width),
+			static_cast<uint32>(height),
+			1
+		};
 		imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 		imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
 		imageInfo.arrayLayers = 1;
@@ -1171,19 +1436,22 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 			barrier_image<IMAGE_WRITE | TRANSFER_WRITE, SYNC_OP::TRANSFER_READ>(baseImageTex, range, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
 		}
 
-		VkOffset3D blitSize{width, height, 1};
 		VkImageBlit imageBlitRegion{};
 		imageBlitRegion.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		imageBlitRegion.srcSubresource.mipLevel = 0;
 		imageBlitRegion.srcSubresource.baseArrayLayer = texViewVk->firstSlice;
 		imageBlitRegion.srcSubresource.layerCount = 1;
-		imageBlitRegion.srcOffsets[1] = blitSize;
+		imageBlitRegion.srcOffsets[1] = {width, height, 1};
 
 		imageBlitRegion.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
 		imageBlitRegion.dstSubresource.mipLevel = 0;
 		imageBlitRegion.dstSubresource.baseArrayLayer = 0;
 		imageBlitRegion.dstSubresource.layerCount = 1;
-		imageBlitRegion.dstOffsets[1] = blitSize;
+		imageBlitRegion.dstOffsets[1] = {
+			width,
+			height,
+			1
+		};
 
 		// Issue the blit command
 		vkCmdBlitImage(m_state.currentCommandBuffer, dumpImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &imageBlitRegion, VK_FILTER_NEAREST);
@@ -1219,6 +1487,7 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 	case VK_FORMAT_R8G8B8A8_SRGB:
 		size = 4 * width * height;
 		break;
+	case VK_FORMAT_R8G8B8_SNORM:
 	case VK_FORMAT_R8G8B8_UNORM:
 	case VK_FORMAT_R8G8B8_SRGB:
 		size = 3 * width * height;
@@ -1271,27 +1540,27 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 
 	bool formatValid = true;
 
-	std::vector<uint8> rgb_data;
-	rgb_data.reserve(3 * width * height);
+	std::vector<uint8> rgb_data(3 * static_cast<size_t>(width) * height);
 
 	switch (format)
 	{
 	case VK_FORMAT_R8G8B8A8_UNORM:
-		for (auto ptr = (uint8*)bufferPtr; ptr < (uint8*)bufferPtr + size; ptr += 4)
+		for (size_t src = 0, dst = 0; src < size; src += 4, dst += 3)
 		{
-			rgb_data.emplace_back(*ptr);
-			rgb_data.emplace_back(*(ptr + 1));
-			rgb_data.emplace_back(*(ptr + 2));
+			rgb_data[dst + 0] = ((uint8*)bufferPtr)[src + 0];
+			rgb_data[dst + 1] = ((uint8*)bufferPtr)[src + 1];
+			rgb_data[dst + 2] = ((uint8*)bufferPtr)[src + 2];
 		}
 		break;
 	case VK_FORMAT_R8G8B8A8_SRGB:
-		for (auto ptr = (uint8*)bufferPtr; ptr < (uint8*)bufferPtr + size; ptr += 4)
+		for (size_t src = 0, dst = 0; src < size; src += 4, dst += 3)
 		{
-			rgb_data.emplace_back(SRGBComponentToRGB(*ptr));
-			rgb_data.emplace_back(SRGBComponentToRGB(*(ptr + 1)));
-			rgb_data.emplace_back(SRGBComponentToRGB(*(ptr + 2)));
+			rgb_data[dst + 0] = SRGBComponentToRGB(((uint8*)bufferPtr)[src + 0]);
+			rgb_data[dst + 1] = SRGBComponentToRGB(((uint8*)bufferPtr)[src + 1]);
+			rgb_data[dst + 2] = SRGBComponentToRGB(((uint8*)bufferPtr)[src + 2]);
 		}
 		break;
+	case VK_FORMAT_R8G8B8_SNORM:
 	case VK_FORMAT_R8G8B8_UNORM:
 		std::copy((uint8*)bufferPtr, (uint8*)bufferPtr + size, rgb_data.begin());
 		break;
@@ -1313,7 +1582,12 @@ void VulkanRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 		vkFreeMemory(m_logicalDevice, imageMemory, nullptr);
 
 	if (formatValid)
+	{
+		if (screenshotCapture)
 		SaveScreenshot(rgb_data, width, height, !padView);
+		if (remoteCapture)
+			RemoteGamepadServer::Get().SubmitVideoFrame(std::move(rgb_data), width, height);
+	}
 }
 
 static const float kQueuePriority = 1.0f;

@@ -1,6 +1,7 @@
 #include "input/emulated/EmulatedController.h"
 
 #include "input/api/Controller.h"
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
 
 #if HAS_WIIMOTE
 #include "input/api/Wiimote/NativeWiimoteController.h"
@@ -77,6 +78,8 @@ void EmulatedController::controllers_update_states()
 void EmulatedController::start_rumble()
 {
 	m_rumble = true;
+	if (type() == VPAD)
+		RemoteGamepadServer::Get().SetRumble(true);
 	std::shared_lock lock(m_mutex);
 	for (const auto& controller : m_controllers)
 	{
@@ -90,6 +93,8 @@ void EmulatedController::stop_rumble()
 		return;
 
 	m_rumble = false;
+	if (type() == VPAD)
+		RemoteGamepadServer::Get().SetRumble(false);
 
 	std::shared_lock lock(m_mutex);
 	for (const auto& controller : m_controllers)

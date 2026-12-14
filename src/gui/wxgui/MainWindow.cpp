@@ -21,6 +21,7 @@
 #include "wxHelper.h"
 #include "helpers/wxHelpers.h"
 #include "PadViewFrame.h"
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
 
 #if BOOST_OS_LINUX || BOOST_OS_MACOS || BOOST_OS_BSD
 #include "resource/embedded/resources.h"
@@ -84,6 +85,7 @@ enum
 	// options
 	MAINFRAME_MENU_ID_OPTIONS_FULLSCREEN = 20200,
 	MAINFRAME_MENU_ID_OPTIONS_SECOND_WINDOW_PADVIEW,
+	MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD,
 	MAINFRAME_MENU_ID_OPTIONS_GRAPHIC,
 	MAINFRAME_MENU_ID_OPTIONS_GRAPHIC_PACKS2,
 	MAINFRAME_MENU_ID_OPTIONS_GENERAL,
@@ -187,6 +189,7 @@ EVT_MENU_RANGE(MAINFRAME_MENU_ID_OPTIONS_LANGUAGE_JAPANESE, MAINFRAME_MENU_ID_OP
 // options menu
 EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_FULLSCREEN, MainWindow::OnOptionsInput)
 EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_SECOND_WINDOW_PADVIEW, MainWindow::OnOptionsInput)
+EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD, MainWindow::OnOptionsInput)
 EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_GRAPHIC, MainWindow::OnOptionsInput)
 EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_GRAPHIC_PACKS2, MainWindow::OnOptionsInput)
 EVT_MENU(MAINFRAME_MENU_ID_OPTIONS_GENERAL, MainWindow::OnOptionsInput)
@@ -438,6 +441,8 @@ wxString MainWindow::GetInitialWindowTitle()
 
 void MainWindow::OnClose(wxCloseEvent& event)
 {
+	RemoteGamepadServer::Get().Stop();
+
 	if (m_debugger_window)
 	{
 		m_debugger_window->CleanupForDestroy();
@@ -903,6 +908,37 @@ void MainWindow::OnOptionsInput(wxCommandEvent& event)
 		TogglePadView();
 		break;
 	}
+		case MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD:
+		{
+			if (event.IsChecked())
+			{
+				RemoteGamepadServer::PairingInfo pairingInfo;
+				std::string error;
+				if (!RemoteGamepadServer::Get().Start(pairingInfo, error))
+				{
+					if (auto* item = m_menuBar->FindItem(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD))
+						item->Check(false);
+					wxMessageBox(wxString::FromUTF8(error), _("Remote GamePad"), wxOK | wxICON_ERROR, this);
+					break;
+				}
+
+				const std::string pairingUrl = fmt::format("http://{}:{}/pair?pin={}", pairingInfo.address, pairingInfo.httpPort, pairingInfo.pin);
+				const wxString message = wxString::Format(
+					_("Remote GamePad server is running.\nPairing PIN: %s\nOpen this address on your phone: %s\nUDP input port: %u\nKeep both devices on the same local network. The server keeps running after this dialog is closed, so the phone can pair at any time. Uncheck the menu item to stop it."),
+					wxString::FromUTF8(pairingInfo.pin), wxString::FromUTF8(pairingUrl), static_cast<unsigned int>(pairingInfo.udpPort));
+				wxMessageBox(message, _("Remote GamePad"), wxOK | wxICON_INFORMATION, this);
+
+				// The listener stays alive: pairing is asynchronous from the phone's
+				// point of view. The checkmark reflects "service running".
+				if (auto* item = m_menuBar->FindItem(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD))
+					item->Check(RemoteGamepadServer::Get().IsRunning());
+			}
+			else
+			{
+				RemoteGamepadServer::Get().Stop();
+			}
+			break;
+		}
 	case MAINFRAME_MENU_ID_OPTIONS_GRAPHIC_PACKS2:
 	{
 		if (m_graphic_pack_window)
@@ -2257,6 +2293,8 @@ void MainWindow::RecreateMenu()
 	optionsMenu->Append(MAINFRAME_MENU_ID_OPTIONS_GRAPHIC_PACKS2, _("&Graphic packs"));
 	m_padViewMenuItem = optionsMenu->AppendCheckItem(MAINFRAME_MENU_ID_OPTIONS_SECOND_WINDOW_PADVIEW, _("&Separate GamePad view"));
 	m_padViewMenuItem->Check(wxConfig.pad_open);
+	auto* remoteGamepadMenuItem = optionsMenu->AppendCheckItem(MAINFRAME_MENU_ID_OPTIONS_REMOTE_GAMEPAD, _("Remote GamePad (LAN)"));
+	remoteGamepadMenuItem->Check(RemoteGamepadServer::Get().IsPaired());
 	optionsMenu->AppendSeparator();
 	#if BOOST_OS_MACOS
 	optionsMenu->Append(MAINFRAME_MENU_ID_OPTIONS_MAC_SETTINGS, _("&Settings..." "\tCtrl-,"));

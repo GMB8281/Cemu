@@ -1,3 +1,4 @@
+
 #include "Cafe/HW/Latte/Renderer/OpenGL/OpenGLRenderer.h"
 #include "WindowSystem.h"
 
@@ -71,6 +72,8 @@ namespace CemuGL
 
 #include "config/ActiveSettings.h"
 #include "config/LaunchSettings.h"
+#include <utility>
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
 
 static const int TEXBUFFER_SIZE = 1024 * 1024 * 32; // 32MB
 
@@ -541,26 +544,11 @@ void OpenGLRenderer::ClearColorbuffer(bool padView)
 
 void OpenGLRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool padView)
 {
-	if(!m_screenshot_requested && m_screenshot_state == ScreenshotState::None)
+	const bool remoteWantsFrame = padView && RemoteGamepadServer::Get().WantsVideoFrame();
+	bool screenshotCapture = false;
+	bool remoteCapture = false;
+	if (!BeginCaptureRequest(padView, IsPadWindowActive(), remoteWantsFrame, screenshotCapture, remoteCapture))
 		return;
-
-	if (IsPadWindowActive())
-	{
-		// we already took a pad view screenshow and want a main window screenshot
-		if (m_screenshot_state == ScreenshotState::Main && padView)
-			return;
-
-		if (m_screenshot_state == ScreenshotState::Pad && !padView)
-			return;
-
-		// remember which screenshot is left to take
-		if (m_screenshot_state == ScreenshotState::None)
-			m_screenshot_state = padView ? ScreenshotState::Main : ScreenshotState::Pad;
-		else
-			m_screenshot_state = ScreenshotState::None;
-	}
-	else
-		m_screenshot_state = ScreenshotState::None;
 
 	int screenshotWidth, screenshotHeight;
 	glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
@@ -603,7 +591,10 @@ void OpenGLRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool pad
 		}
 	}
 
+	if (screenshotCapture)
 	SaveScreenshot(rgb_data, screenshotWidth, screenshotHeight, !padView);
+	if (remoteCapture)
+		RemoteGamepadServer::Get().SubmitVideoFrame(std::move(rgb_data), screenshotWidth, screenshotHeight);
 }
 
 void OpenGLRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter, sint32 imageX, sint32 imageY, sint32 imageWidth, sint32 imageHeight, bool padView, bool clearBackground)

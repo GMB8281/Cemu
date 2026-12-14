@@ -644,9 +644,13 @@ else()
 	set(glslang_target "glslang::glslang")
 endif()
 
+find_package(libyuv CONFIG REQUIRED)
+
 target_link_libraries(CemuCafe PRIVATE
 	CemuCommon
+	yuv
   CemuGui
+  CemuUtil
   ZArchive::zarchive
   imguiImpl
   pugixml::pugixml

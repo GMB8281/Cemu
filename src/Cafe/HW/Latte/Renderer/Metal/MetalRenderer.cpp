@@ -1,3 +1,4 @@
+
 #include "Cafe/HW/Latte/Renderer/Metal/MetalRenderer.h"
 #include "Cafe/HW/Latte/Renderer/Metal/MetalMemoryManager.h"
 #include "Cafe/HW/Latte/Renderer/Metal/LatteTextureMtl.h"
@@ -21,6 +22,8 @@
 #include "Cemu/Logging/CemuLogging.h"
 #include "Cafe/HW/Latte/Core/FetchShader.h"
 #include "Cafe/HW/Latte/Core/LatteConst.h"
+#include <utility>
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
 #include "config/CemuConfig.h"
 
 #define IMGUI_IMPL_METAL_CPP
@@ -395,26 +398,11 @@ void MetalRenderer::SwapBuffers(bool swapTV, bool swapDRC)
 }
 
 void MetalRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool padView) {
-	if (!m_screenshot_requested && m_screenshot_state == ScreenshotState::None)
+	const bool remoteWantsFrame = padView && RemoteGamepadServer::Get().WantsVideoFrame();
+	bool screenshotCapture = false;
+	bool remoteCapture = false;
+	if (!BeginCaptureRequest(padView, m_mainLayer.GetDrawable(), remoteWantsFrame, screenshotCapture, remoteCapture))
 		return;
-
-	if (m_mainLayer.GetDrawable())
-	{
-		// we already took a pad view screenshow and want a main window screenshot
-		if (m_screenshot_state == ScreenshotState::Main && padView)
-			return;
-
-		if (m_screenshot_state == ScreenshotState::Pad && !padView)
-			return;
-
-		// remember which screenshot is left to take
-		if (m_screenshot_state == ScreenshotState::None)
-			m_screenshot_state = padView ? ScreenshotState::Main : ScreenshotState::Pad;
-		else
-			m_screenshot_state = ScreenshotState::None;
-	}
-	else
-		m_screenshot_state = ScreenshotState::None;
 
 	auto texMtl = static_cast<LatteTextureMtl*>(texView->baseTexture);
 
@@ -477,7 +465,12 @@ void MetalRenderer::HandleScreenshotRequest(LatteTextureView* texView, bool padV
 	}
 
 	if (formatValid)
+	{
+		if (screenshotCapture)
 		SaveScreenshot(rgb_data, width, height, !padView);
+		if (remoteCapture)
+			RemoteGamepadServer::Get().SubmitVideoFrame(std::move(rgb_data), width, height);
+	}
 }
 
 void MetalRenderer::DrawBackbufferQuad(LatteTextureView* texView, RendererOutputShader* shader, bool useLinearTexFilter,

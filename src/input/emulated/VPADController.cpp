@@ -1,4 +1,5 @@
 #include "input/emulated/VPADController.h"
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
 #include "input/api/Controller.h"
 #ifdef HAS_SDL
 #include "input/api/SDL/SDLController.h"
@@ -49,8 +50,11 @@ enum ControllerVPADMapping2 : uint32
 void VPADController::VPADRead(VPADStatus_t& status, const BtnRepeat& repeat)
 {
 	controllers_update_states();
-	m_mic_active = false;
-	m_screen_active = false;
+	RemoteGamepadInputState remoteInput{};
+	const bool remoteConnected = RemoteGamepadServer::Get().GetInputState(remoteInput);
+	const RemoteGamepadInputState* remote = remoteConnected ? &remoteInput : nullptr;
+	m_mic_active = remoteConnected && remoteInput.micEnabled;
+	m_screen_active = remoteConnected && remoteInput.screenButton;
 	for (uint32 i = kButtonId_A; i < kButtonId_Max; ++i)
 	{
 		// axis will be aplied later
@@ -75,9 +79,24 @@ void VPADController::VPADRead(VPADStatus_t& status, const BtnRepeat& repeat)
 		}
 	}
 
-	m_homebutton_down |= is_home_down();
+	m_homebutton_down |= is_home_down() || (remoteConnected && (remoteInput.buttons & VPAD_HOME) != 0);
 
-	const auto axis = get_axis();
+	auto axis = get_axis();
+	if (remoteConnected)
+	{
+		axis.x = remoteInput.leftX;
+		axis.y = remoteInput.leftY;
+		status.hold |= remoteInput.buttons;
+		// Wii U VPAD exposes digital L/R shoulder buttons. Clients may send
+		// analogue trigger positions; threshold them into those same buttons.
+		if (remoteInput.leftTrigger >= 0.5f)
+			status.hold |= VPAD_L;
+		if (remoteInput.rightTrigger >= 0.5f)
+			status.hold |= VPAD_R;
+		// VPAD's full-battery value is 0xC0, not 100.
+		status.batteryLevel = static_cast<uint8>((0xC0u * remoteInput.batteryLevel) / 100u);
+		status.micStatus = remoteInput.micEnabled ? 1 : 0;
+	}
 	status.leftStick.x = axis.x;
 	status.leftStick.y = axis.y;
 
@@ -95,7 +114,12 @@ void VPADController::VPADRead(VPADStatus_t& status, const BtnRepeat& repeat)
 	else if (axis.y >= kAxisThreshold || (HAS_FLAG(last_hold, VPAD_STICK_L_UP) && axis.y >= kHoldAxisThreshold))
 		status.hold |= VPAD_STICK_L_UP;
 
-	const auto rotation = get_rotation();
+	auto rotation = get_rotation();
+	if (remoteConnected)
+	{
+		rotation.x = remoteInput.rightX;
+		rotation.y = remoteInput.rightY;
+	}
 	status.rightStick.x = rotation.x;
 	status.rightStick.y = rotation.y;
 
@@ -136,14 +160,14 @@ void VPADController::VPADRead(VPADStatus_t& status, const BtnRepeat& repeat)
 	m_last_holdvalue = currentHold;
 
 	// touch
-	update_touch(status);
+	update_touch(status, remote);
 
 	// motion
 	status.dir.x = {1, 0, 0};
 	status.dir.y = {0, 1, 0};
 	status.dir.z = {0, 0, 1};
 	status.accXY = {1.0f, 0.0f};
-	update_motion(status);
+	update_motion(status, remote);
 }
 
 void VPADController::update()
@@ -184,7 +208,7 @@ void VPADController::update()
 	}
 }
 
-void VPADController::update_touch(VPADStatus_t& status)
+void VPADController::update_touch(VPADStatus_t& status, const RemoteGamepadInputState* remoteInput)
 {
 	status.tpData.touch = kTpTouchOff;
 	status.tpData.validity = kTpInvalid;
@@ -195,7 +219,17 @@ void VPADController::update_touch(VPADStatus_t& status)
 
 	auto& instance = InputManager::instance();
 	bool pad_view;
-	if (has_position())
+	if (remoteInput && remoteInput->touchDown)
+	{
+		const float x = std::clamp(remoteInput->touchX, 0.0f, 1.0f);
+		const float y = std::clamp(remoteInput->touchY, 0.0f, 1.0f);
+		status.tpData.touch = kTpTouchOn;
+		status.tpData.validity = kTpValid;
+		status.tpData.x = static_cast<uint16>(x * 3883.0f + 92.0f);
+		status.tpData.y = static_cast<uint16>(4095.0f - y * 3694.0f - 254.0f);
+		m_last_touch_position = glm::ivec2{status.tpData.x, status.tpData.y};
+	}
+	else if (has_position())
 	{
 		const auto mouse = get_position();
 
@@ -236,8 +270,30 @@ void VPADController::update_touch(VPADStatus_t& status)
 	status.tpProcessed2 = status.tpData;
 }
 
-void VPADController::update_motion(VPADStatus_t& status)
+void VPADController::update_motion(VPADStatus_t& status, const RemoteGamepadInputState* remoteInput)
 {
+	if (remoteInput && remoteInput->motionValid)
+	{
+		status.acc.x = remoteInput->accel[0];
+		status.acc.y = remoteInput->accel[1];
+		status.acc.z = remoteInput->accel[2];
+		status.accMagnitude = remoteInput->accelerationMagnitude;
+		status.accAcceleration = remoteInput->accelerationFactor;
+		status.gyroChange.x = remoteInput->gyroChange[0];
+		status.gyroChange.y = remoteInput->gyroChange[1];
+		status.gyroChange.z = remoteInput->gyroChange[2];
+		status.gyroOrientation.x = remoteInput->gyroOrientation[0];
+		status.gyroOrientation.y = remoteInput->gyroOrientation[1];
+		status.gyroOrientation.z = remoteInput->gyroOrientation[2];
+		status.dir.x = {remoteInput->attitude[0], remoteInput->attitude[1], remoteInput->attitude[2]};
+		status.dir.y = {remoteInput->attitude[3], remoteInput->attitude[4], remoteInput->attitude[5]};
+		status.dir.z = {remoteInput->attitude[6], remoteInput->attitude[7], remoteInput->attitude[8]};
+		status.magnet.x = remoteInput->magnetometer[0];
+		status.magnet.y = remoteInput->magnetometer[1];
+		status.magnet.z = remoteInput->magnetometer[2];
+		return;
+	}
+
 	if (has_motion())
 	{
 		auto motionSample = get_motion_data();

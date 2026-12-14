@@ -188,6 +188,35 @@ protected:
 		Pad,
 	};
 	ScreenshotState m_screenshot_state = ScreenshotState::None;
+
+	// Shared gating for HandleScreenshotRequest in every backend: advances the
+	// two-window screenshot state machine and reports what must be captured.
+	// remoteWantsFrame must be passed as (padView && WantsVideoFrame()) by the
+	// caller, so the capture-slot reservation stays short-circuited on padView.
+	bool BeginCaptureRequest(bool padView, bool hasSecondWindow, bool remoteWantsFrame,
+		bool& screenshotCapture, bool& remoteCapture)
+	{
+		remoteCapture = padView && remoteWantsFrame;
+		screenshotCapture = m_screenshot_requested || m_screenshot_state != ScreenshotState::None;
+		if (!screenshotCapture && !remoteCapture)
+			return false;
+		if (screenshotCapture && hasSecondWindow)
+		{
+			// Preserve the existing two-window screenshot sequence. Remote video
+			// capture is independent and may still need this same readback.
+			if (m_screenshot_state == ScreenshotState::Main && padView)
+				screenshotCapture = false;
+			else if (m_screenshot_state == ScreenshotState::Pad && !padView)
+				screenshotCapture = false;
+			else if (m_screenshot_state == ScreenshotState::None)
+				m_screenshot_state = padView ? ScreenshotState::Main : ScreenshotState::Pad;
+			else
+				m_screenshot_state = ScreenshotState::None;
+		}
+		else if (screenshotCapture)
+			m_screenshot_state = ScreenshotState::None;
+		return screenshotCapture || remoteCapture;
+	}
 	bool m_screenshot_requested = false;
 	ScreenshotSaveFunction m_on_save_screenshot;
 

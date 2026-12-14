@@ -5,6 +5,10 @@
   "dependencies": [
     "pugixml",
     "zlib",
+    {
+      "name": "boost-asio",
+      "default-features": false
+    },
     "zstd",
     {
       "name": "libzip",
@@ -63,7 +67,9 @@
         "zip"
       ]
     },
-    "libusb"
+    "libusb",
+    "openh264",
+    "libyuv"
   ],
   "overrides": [
     {

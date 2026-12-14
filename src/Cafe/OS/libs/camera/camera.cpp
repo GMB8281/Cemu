@@ -6,6 +6,16 @@
 #include "Cafe/OS/libs/coreinit/coreinit_Time.h"
 #include "Cafe/HW/Espresso/PPCCallback.h"
 #include "Common/CafeStaticVar.h"
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
+
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+#include <libyuv/convert.h>
+#include <libyuv/convert_from.h>
 
 namespace camera
 {
@@ -32,12 +42,12 @@ namespace camera
 	{
 		/* +0x00 */ uint32be surfaceSize;
 		/* +0x04 */ MEMPTR<void> surfacePtr;
-		/* +0x08 */ uint32be ukn08;
-		/* +0x0C */ uint32be ukn0C;
-		/* +0x10 */ uint32be ukn10;
-		/* +0x14 */ uint32be ukn14;
-		/* +0x18 */ uint32be ukn18;
-		/* +0x1C */ uint32be ukn1C;
+		/* +0x08 */ uint32be width;
+		/* +0x0C */ uint32be height;
+		/* +0x10 */ uint32be pitch;
+		/* +0x14 */ uint32be alignment;
+		/* +0x18 */ uint32be tileMode;
+		/* +0x1C */ uint32be pixelFormat;
 	};
 
 	struct CAMCallbackParam 
@@ -152,6 +162,105 @@ namespace camera
 		return CAM_ERROR_SUCCESS; // always return success
 	}
 
+
+// Camera.rpl contract: linear NV12, 640x480, 768-byte pitch (wut:
+// CAMERA_WIDTH / CAMERA_HEIGHT / CAMERA_PITCH). The surface is contiguous:
+// Y occupies pitch*height bytes, immediately followed by interleaved UV.
+constexpr int kCamWidth = 640;
+constexpr int kCamHeight = 480;
+constexpr int kCamPitch = 768;
+constexpr size_t kCamSurfaceSize = static_cast<size_t>(kCamPitch) * kCamHeight * 3 / 2;
+
+static void FeedRemoteCameraSurface(const CAMTargetSurface& targetSurface)
+{
+	std::shared_ptr<const std::vector<uint8_t>> rgb;
+	int sourceWidth = 0;
+	int sourceHeight = 0;
+	uint64 generation = 0;
+	if (!RemoteGamepadServer::Get().GetCameraFrame(rgb, sourceWidth, sourceHeight, generation))
+		return;
+
+	// The remote client normalizes every frame to 640x480 RGB888.
+	if (!rgb || sourceWidth != kCamWidth || sourceHeight != kCamHeight ||
+		rgb->size() != static_cast<size_t>(kCamWidth) * kCamHeight * 3)
+		return;
+
+	const uint32 surfaceSize = targetSurface.surfaceSize.value();
+	const uint32 tileMode = targetSurface.tileMode.value();
+	const uint32 pixelFormat = targetSurface.pixelFormat.value();
+
+	// Camera.rpl's CAMSurface contract: linear NV12, tileMode=0, pixelFormat=0.
+	if (tileMode != 0 || pixelFormat != 0)
+	{
+		cemuLog_logDebugOnce(LogType::Force,
+			"Remote GamePad camera: unsupported CAM surface layout (tileMode={}, pixelFormat={})",
+			tileMode, pixelFormat);
+		return;
+	}
+	if (surfaceSize < kCamSurfaceSize || targetSurface.surfacePtr.IsNull())
+	{
+		cemuLog_logDebugOnce(LogType::Force,
+			"Remote GamePad camera: invalid surface allocation (size={}, required={})",
+			surfaceSize, kCamSurfaceSize);
+		return;
+	}
+	auto* destination = static_cast<uint8_t*>(
+		memory_getPointerFromVirtualOffset(targetSurface.surfacePtr.GetMPTR()));
+	if (!destination)
+		return;
+
+	// CAMUpdate60 runs at 60 Hz while the phone camera produces only 12-15
+	// unique frames. Convert each incoming frame once, then memcpy the cached
+	// NV12 surface for the remaining callbacks. libyuv handles both RGB->I420
+	// and I420->NV12 so chroma order/siting cannot drift.
+	static std::mutex s_cacheMutex;
+	static std::shared_ptr<const std::vector<uint8_t>> s_cachedSource;
+	static uint64 s_cachedGeneration = 0;
+	static std::vector<uint8_t> s_cachedNv12;
+	static thread_local std::vector<uint8_t> s_i420;
+
+	std::lock_guard cacheLock(s_cacheMutex);
+	if (s_cachedSource != rgb || s_cachedGeneration != generation)
+	{
+		constexpr size_t ySize = static_cast<size_t>(kCamWidth) * kCamHeight;
+		s_i420.resize(ySize * 3 / 2);
+		auto* srcY = s_i420.data();
+		auto* srcU = srcY + ySize;
+		auto* srcV = srcU + ySize / 4;
+		if (!RemoteGamepad::ConvertRgb24ToI420(rgb->data(), kCamWidth, kCamHeight,
+			srcY, kCamWidth, srcU, kCamWidth / 2, srcV, kCamWidth / 2))
+			return;
+
+		s_cachedNv12.assign(kCamSurfaceSize, 0);
+		auto* dstY = s_cachedNv12.data();
+		auto* dstUv = dstY + static_cast<size_t>(kCamPitch) * kCamHeight;
+		// Neutral chroma (128) so the pitch padding never turns green.
+		std::memset(dstUv, 128, static_cast<size_t>(kCamPitch) * (kCamHeight / 2));
+		if (libyuv::I420ToNV12(srcY, kCamWidth, srcU, kCamWidth / 2, srcV, kCamWidth / 2,
+			dstY, kCamPitch, dstUv, kCamPitch, kCamWidth, kCamHeight) != 0)
+			return;
+
+		// Replicate the last valid column into the pitch padding (pitch > width).
+		for (int row = 0; row < kCamHeight; ++row)
+		{
+			uint8_t* line = dstY + static_cast<size_t>(row) * kCamPitch;
+			std::memset(line + kCamWidth, line[kCamWidth - 1], kCamPitch - kCamWidth);
+		}
+		for (int row = 0; row < kCamHeight / 2; ++row)
+		{
+			uint8_t* line = dstUv + static_cast<size_t>(row) * kCamPitch;
+			for (int x = kCamWidth; x + 1 < kCamPitch; x += 2)
+			{
+				line[x] = line[kCamWidth - 2];
+				line[x + 1] = line[kCamWidth - 1];
+			}
+		}
+		s_cachedSource = rgb;
+		s_cachedGeneration = generation;
+	}
+	std::memcpy(destination, s_cachedNv12.data(), kCamSurfaceSize);
+}
+
 	void ppcCAMUpdate60(PPCInterpreter_t* hCPU)
 	{
 		// update all open camera instances
@@ -167,6 +276,7 @@ namespace camera
 			if (camInstance->queue_targetSurfaces.empty())
 				continue;
 			auto& targetSurface = camInstance->queue_targetSurfaces.front();
+			FeedRemoteCameraSurface(targetSurface);
 			g_cameraHandlerParam->type = 0;
 			g_cameraHandlerParam->field1 = targetSurface.surfacePtr.GetMPTR();
 			g_cameraHandlerParam->field2 = targetSurface.surfaceSize;

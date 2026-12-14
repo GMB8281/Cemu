@@ -5,6 +5,9 @@
 #include "input/api/XInput/XInputControllerProvider.h"
 #endif
 
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
+#include "WindowSystem.h"
+
 #if HAS_WIIMOTE
 #include "input/api/Wiimote/WiimoteControllerProvider.h"
 #endif
@@ -727,11 +730,43 @@ std::optional<glm::ivec2> InputManager::get_right_down_mouse_info(bool* is_pad)
 	return {};
 }
 
+
+// While a remote GamePad is paired, player 1 must be a Wii U GamePad: the remote
+// state is applied inside VPADController::VPADRead, which vpad::VPADRead only
+// calls when a VPAD emulated controller exists. Runs on the input thread with no
+// lock held (set_controller takes the exclusive lock itself).
+static void EnsureRemoteGamepadIsPlayerOne()
+{
+	static auto s_lastCheck = std::chrono::steady_clock::time_point{};
+	const auto now = std::chrono::steady_clock::now();
+	if ((now - s_lastCheck) < std::chrono::milliseconds(500))
+		return;
+	s_lastCheck = now;
+
+	if (!RemoteGamepadServer::Get().IsPaired())
+		return;
+	// never fight the user while the input configuration window is open
+	if (WindowSystem::InputConfigWindowHasFocus())
+		return;
+
+	auto& instance = InputManager::instance();
+	const auto playerOne = instance.get_controller(0);
+	if (playerOne && playerOne->type() == EmulatedController::Type::VPAD)
+		return;
+
+	instance.set_controller(0, EmulatedController::Type::VPAD);
+	cemuLog_log(LogType::Force, "Remote GamePad: forcing Wii U GamePad as player 1 controller");
+}
+
+
 void InputManager::update_thread()
 {
 	SetThreadName("Input_update");
 	while (!m_update_thread_shutdown.load(std::memory_order::relaxed))
 	{
+		// Must run without m_mutex held: set_controller() locks it exclusively.
+		EnsureRemoteGamepadIsPlayerOne();
+
 		std::shared_lock lock(m_mutex);
 		for (auto& pad : m_vpad)
 		{

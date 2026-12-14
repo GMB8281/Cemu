@@ -56,13 +56,14 @@ function(cemu_use_precompiled_header target_name)
 endfunction()
 
 add_subdirectory(Common)
+# CemuUtil is a low-level dependency of Cafe, Input and the GUI.
+add_subdirectory(util)
 add_subdirectory(gui)
 add_subdirectory(Cafe)
 add_subdirectory(Cemu)
 add_subdirectory(config)
 add_subdirectory(input)
 add_subdirectory(audio)
-add_subdirectory(util)
 add_subdirectory(imgui)
 add_subdirectory(resource)
 

@@ -2,6 +2,7 @@
 #include "input/InputManager.h"
 #include "audio/IAudioInputAPI.h"
 #include "config/CemuConfig.h"
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
 
 enum class MIC_RESULT
 {
@@ -78,7 +79,7 @@ bool mic_isConnected(uint32 drcIndex)
 	if( drcIndex != 0 )
 		return false;
 
-	return InputManager::instance().get_vpad_controller(drcIndex) != nullptr;
+	return InputManager::instance().get_vpad_controller(drcIndex) != nullptr || RemoteGamepadServer::Get().IsPaired();
 }
 
 sint32 mic_availableSamples(uint32 drcIndex)
@@ -424,6 +425,24 @@ void mic_updateOnAXFrame()
 			mic_updateDevicePlayState(false);
 			return;
 		}
+	}
+
+	RemoteGamepadInputState remoteInput{};
+	if (RemoteGamepadServer::Get().GetInputState(remoteInput) && remoteInput.micEnabled)
+	{
+		// The remote client supplies signed PCM16 mono at 32 kHz. The game-side
+		// microphone API consumes 96 samples per 3 ms audio frame.
+		std::shared_lock lock(g_audioInputMutex);
+		mic_updateDevicePlayState(false);
+		std::array<sint16, MIC_SAMPLES_PER_3MS_32KHZ> remoteSamples{};
+		std::vector<int16_t> receivedSamples;
+		if (RemoteGamepadServer::Get().PopMicrophoneSamples(receivedSamples, remoteSamples.size()))
+		{
+			const size_t count = std::min(receivedSamples.size(), remoteSamples.size());
+			std::copy_n(receivedSamples.begin(), count, remoteSamples.begin());
+		}
+		mic_feedSamples(0, remoteSamples.data(), static_cast<sint32>(remoteSamples.size()));
+		return;
 	}
 
 	std::shared_lock lock(g_audioInputMutex);

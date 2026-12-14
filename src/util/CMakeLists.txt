@@ -49,6 +49,8 @@ add_library(CemuUtil
   MemMapper/MemMapper.h
   Socket/Socket.cpp
   Socket/Socket.h
+  RemoteGamepad/RemoteGamepadServer.cpp
+  RemoteGamepad/RemoteGamepadServer.h
   SystemInfo/SystemInfo.cpp
   SystemInfo/SystemInfo.h
   ThreadPool/ThreadPool.h
@@ -99,6 +101,19 @@ endif()
 
 target_include_directories(CemuUtil PUBLIC "../")
 
+target_include_directories(CemuUtil PRIVATE ${RAPIDJSON_INCLUDE_DIRS})
+
+find_path(OPENH264_INCLUDE_DIR wels/codec_api.h REQUIRED)
+find_package(libyuv CONFIG REQUIRED)
+find_library(OPENH264_LIBRARY NAMES openh264 REQUIRED)
+target_include_directories(CemuUtil PRIVATE ${OPENH264_INCLUDE_DIR})
+
 target_link_libraries(CemuUtil PRIVATE
   CemuCommon
+  ${OPENH264_LIBRARY}
+  yuv
 )
+
+if(WIN32)
+  target_link_libraries(CemuUtil PRIVATE ws2_32)
+endif()

@@ -17,6 +17,7 @@
 #include "Cafe/OS/libs/erreula/erreula.h"
 #include "input/InputManager.h"
 #include "Cafe/OS/libs/swkbd/swkbd.h"
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
 
 uint32 prevScissorX = 0;
 uint32 prevScissorY = 0;
@@ -1011,7 +1012,7 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 	auto getVPADScreenActive = [](size_t n) -> std::pair<bool, bool> {
 		auto controller = InputManager::instance().get_vpad_controller(n);
 		if (!controller)
-			return {false,false};
+			return {false, false};
 		auto pressed = controller->is_screen_active();
 		auto toggle = controller->is_screen_active_toggle();
 		return {pressed && !toggle, pressed && toggle};
@@ -1028,16 +1029,35 @@ void LatteRenderTarget_itHLECopyColorBufferToScanBuffer(MPTR colorBufferPtr, uin
 
 	bool& isDRCPrimary = LatteGPUState.isDRCPrimary;
 
-	if(togglePressed && !togglePressedLast)
+	if (togglePressed && !togglePressedLast)
 		isDRCPrimary = !isDRCPrimary;
 	togglePressedLast = togglePressed;
 
 	bool showDRC = swkbd_hasKeyboardInputHook() == false && (isDRCPrimary ^ altScreenRequested);
 
-	if ((renderTarget & RENDER_TARGET_DRC) && g_renderer->IsPadWindowActive())
+	const bool isDrcTarget = (renderTarget & RENDER_TARGET_DRC) != 0;
+	bool drcCapturedForRemote = false;
+
+	if (isDrcTarget && g_renderer->IsPadWindowActive())
+	{
 		LatteRenderTarget_copyToBackbuffer(texView, true);
-	if (((renderTarget & RENDER_TARGET_TV) && !showDRC) || ((renderTarget & RENDER_TARGET_DRC) && showDRC))
+		drcCapturedForRemote = true; // copyToBackbuffer already ran HandleScreenshotRequest(padView=true)
+	}
+	if (((renderTarget & RENDER_TARGET_TV) && !showDRC) || (isDrcTarget && showDRC))
 		LatteRenderTarget_copyToBackbuffer(texView, false);
+
+	// The remote GamePad must receive the DRC surface even when the separate pad
+	// window is closed, or when the DRC is being shown inside the main window.
+	// Without this the LAN client never gets a single frame.
+	if (isDrcTarget && !drcCapturedForRemote)
+	{
+		// HandleScreenshotRequest performs the capture-rate reservation itself.
+		// Do not call WantsVideoFrame() here as well: the reservation is stateful,
+		// and checking it twice used to consume the reservation before readback.
+		LatteTexture_UpdateDataToLatest(texView->baseTexture);
+		LatteTC_MarkTextureStillInUse(texView->baseTexture);
+		g_renderer->HandleScreenshotRequest(texView, true);
+	}
 }
 
 

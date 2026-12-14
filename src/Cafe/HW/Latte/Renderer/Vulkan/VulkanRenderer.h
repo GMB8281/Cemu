@@ -635,6 +635,32 @@ private:
 	uint8* m_textureReadbackBufferPtr = nullptr;
 	uint32 m_textureReadbackBufferWriteIndex = 0;
 
+	// Asynchronous remote GamePad video readback. A small ring keeps the GPU
+	// from being synchronously stalled by a CPU read after every captured frame.
+	struct RemoteVideoReadbackSlot
+	{
+		VkBuffer buffer = VK_NULL_HANDLE;
+		VkDeviceMemory memory = VK_NULL_HANDLE;
+		uint8* mapped = nullptr;
+		uint64 commandBufferId = 0;
+		uint64 frameSequence = 0;
+		bool pending = false;
+	};
+	static constexpr size_t REMOTE_VIDEO_READBACK_SLOT_COUNT = 6;
+	std::array<RemoteVideoReadbackSlot, REMOTE_VIDEO_READBACK_SLOT_COUNT> m_remoteVideoReadbackSlots{};
+	size_t m_remoteVideoReadbackNextSlot = 0;
+	uint64 m_remoteVideoCaptureSequence = 0;
+	VkImage m_remoteVideoCaptureImage = VK_NULL_HANDLE;
+	VkDeviceMemory m_remoteVideoCaptureImageMemory = VK_NULL_HANDLE;
+	VkFormat m_remoteVideoCaptureImageFormat = VK_FORMAT_UNDEFINED;
+	bool m_remoteVideoCaptureImageInitialized = false;
+// Remote GamePad DRC capture helpers (asynchronous readback path).
+void HandleRemoteVideoCapture(LatteTextureViewVk* texViewVk, LatteTextureVk* baseImageTex,
+	VkImage baseImage, VkImageSubresourceLayers sourceLayers, int sourceWidth, int sourceHeight);
+void ReleaseRemoteCaptureImage();
+void ReleaseRemoteReadbackSlot(RemoteVideoReadbackSlot& slot);
+bool EnsureRemoteReadbackSlots(VkDeviceSize remoteBytes);
+
 	// placeholder objects to simulate NULL buffers and textures
 	struct NullTexture
 	{

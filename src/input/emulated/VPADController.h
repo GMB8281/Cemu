@@ -4,6 +4,8 @@
 #include "Cafe/OS/libs/vpad/vpad.h"
 
 
+struct RemoteGamepadInputState;
+
 class VPADController : public EmulatedController
 {
 public:
@@ -104,7 +106,7 @@ private:
 	std::queue<std::vector<bool>> m_rumble_queue;
 	uint8 m_parser = 0;
 
-	void update_touch(VPADStatus_t& status);
-	void update_motion(VPADStatus_t& status);
+	void update_touch(VPADStatus_t& status, const RemoteGamepadInputState* remoteInput);
+	void update_motion(VPADStatus_t& status, const RemoteGamepadInputState* remoteInput);
 	glm::ivec2 m_last_touch_position{};
 };

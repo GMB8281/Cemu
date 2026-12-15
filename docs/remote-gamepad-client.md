@@ -11,8 +11,8 @@ O Cemu expõe três canais na rede local:
 | Canal | Transporte | Direção | Uso |
 |---|---|---|---|
 | Pareamento | HTTP/TCP | Cliente → Cemu | PIN de seis dígitos e obtenção do token da sessão |
-| Vídeo | HTTP/TCP, multipart | Cemu → Cliente | Access units H.264 (Annex B) da tela DRC/GamePad |
-| Entrada/áudio/rumble | UDP | Bidirecional | Botões, eixos, toque, sensores, microfone e vibração |
+| Vídeo/áudio DRC | HTTP/TCP, multipart | Cemu → Cliente | Access units H.264 (Annex B) e PCM16 estéreo da saída de áudio do GamePad |
+| Entrada/microfone/rumble | UDP | Bidirecional | Botões, eixos, toque, sensores, microfone e vibração |
 | Câmera | HTTP/TCP POST | Cliente → Cemu | Quadro RGB888 cru de 640×480 da câmera do dispositivo |
 
 O servidor escuta em IPv4 em todas as interfaces. A porta HTTP padrão é `26760` e a porta UDP padrão é `26761`. Se uma porta estiver ocupada, o Cemu escolhe uma porta livre. Portanto, use sempre as portas mostradas na janela do Cemu e/ou devolvidas pela resposta de pareamento; não as fixe no cliente.
@@ -96,6 +96,21 @@ X-Cemu-Height: 480
 ```
 
 O separador final da parte é `\r\n`. O parser deve localizar o cabeçalho, ler exatamente `Content-Length` bytes binários e então continuar procurando o próximo separador. Não dependa dos limites dos pacotes TCP: cabeçalhos e access units podem chegar divididos entre várias leituras. Partes `text/plain` com `X-Cemu-Heartbeat: 1` são apenas keep-alive e devem ser descartadas.
+
+O mesmo multipart também transporta o áudio destinado ao alto-falante do Wii U GamePad. As partes de áudio podem aparecer intercaladas com quadros H.264 e usam PCM16 little-endian, estéreo, 48 kHz:
+
+```http
+--cemu-frame
+Content-Type: audio/pcm
+Content-Length: 2304
+X-Cemu-Audio-Sample-Rate: 48000
+X-Cemu-Audio-Channels: 2
+X-Cemu-Audio-Format: s16le
+
+<2304 bytes PCM16 estéreo little-endian, 12 ms>
+```
+
+O cliente deve tratar `video/h264` e `audio/pcm` como tipos de parte independentes, sempre consumindo exatamente `Content-Length` bytes antes de procurar o próximo separador. A ausência de quadros H.264 não encerra o canal de áudio: alguns jogos não atualizam a tela DRC, mas continuam enviando áudio e aceitando comandos. No Android, reproduza PCM16 estéreo a 48 kHz em um `AudioTrack` no modo `MODE_STREAM`. Ao encerrar o stream, descarte a fila de áudio e libere o dispositivo de reprodução.
 
 `X-Cemu-Frame` é um contador crescente; `X-Cemu-Width` e `X-Cemu-Height` informam a resolução codificada. O fluxo é limitado a até 60 FPS. O servidor conserva apenas o quadro mais recente antes da codificação, evitando acumular atraso quando o encoder fica momentaneamente mais lento. O H.264 usa perfil Baseline, baixa complexidade, GOP de até 120 quadros e bitrate-alvo de 8 Mbit/s (máximo configurado de 12 Mbit/s). SPS/PPS são enviados junto aos quadros-chave para permitir inicialização e recuperação do decoder.
 
@@ -276,7 +291,7 @@ O gerenciador **Options → Manage paired GamePads** permite adicionar um novo d
 
 1. No primeiro uso, o usuário escaneia o QR exibido pelo Cemu (ou digita IP, porta e PIN). O app cria um `device_id` persistente.
 2. O app faz `GET /pair?pin=...&device_id=...`, armazena o token de forma persistente e lê `udp_port`. Nas conexões seguintes, faz `GET /resume?device_id=...&token=...` sem solicitar PIN.
-3. O app conecta `GET /stream?token=...`, lê access units H.264 do multipart e os entrega a um decoder `video/avc` (no Android, `MediaCodec` com saída em `Surface`).
+3. O app conecta `GET /stream?token=...`, lê access units H.264 do multipart e os entrega a um decoder `video/avc` (no Android, `MediaCodec` com saída em `Surface`); partes `audio/pcm` são encaminhadas ao reprodutor PCM estéreo de 48 kHz. O stream deve permanecer conectado mesmo quando o jogo não produzir quadros DRC.
 4. Um loop de entrada a 60–120 Hz envia `CGP1\n` + JSON com sequência crescente e estado completo.
 5. Um receiver UDP trata `CRMB` e aciona a vibração.
 6. Se o usuário habilitar a câmera, um produtor envia RGB888 cru de 640×480 para `/camera-rgb?token=...`. O servidor alimenta a superfície NV12 do Wii U.
@@ -319,6 +334,6 @@ while (connected) {
 - O servidor usa HTTP sem TLS e UDP sem criptografia. O PIN/token impede conexões casuais, mas não protege contra alguém que monitore ou controle a rede local. Use somente em uma LAN confiável; não encaminhe as portas para a Internet.
 - O servidor mantém vários dispositivos confiáveis, mas permite apenas um dispositivo ativo por vez. Um segundo dispositivo pode ser pareado enquanto o serviço está habilitado; ele só assume a sessão quando o dispositivo ativo desconectar ou deixar de enviar entrada por tempo suficiente.
 - O vídeo usa H.264 Baseline por OpenH264; não há fallback PNG para o stream da tela. A câmera usa RGB888 cru em 640×480. A latência real depende também do encoder/decoder e da rede.
-- A implementação cobre botões, sticks, gatilhos digitais via limiar, toque, acelerômetro, giroscópio, orientação, magnetômetro, câmera, microfone, bateria, estado de tela e rumble.
+- A implementação cobre botões, sticks, gatilhos digitais via limiar, toque, acelerômetro, giroscópio, orientação, magnetômetro, tela DRC H.264, áudio DRC PCM16 estéreo de 48 kHz, câmera, microfone, bateria, estado de tela e rumble.
 - NFC/amiibo, IR e protocolos de acessórios adicionais não fazem parte desta primeira versão.
 - Os formatos de câmera são restritos às superfícies lineares NV12 descritas acima.

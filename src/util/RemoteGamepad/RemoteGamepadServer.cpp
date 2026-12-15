@@ -566,6 +566,15 @@ struct RemoteGamepadServer::Impl
 	int latestH264Width = 0;
 	int latestH264Height = 0;
 	std::uint64_t latestH264Serial = 0;
+	struct AudioPacket
+	{
+		std::vector<std::uint8_t> pcm;
+		std::uint32_t sampleRate = 48000;
+		std::uint8_t channels = 2;
+	};
+	// At 48 kHz each DRC block is 12 ms. Bound this queue to keep latency low
+	// if the Wi-Fi link temporarily cannot sustain real-time audio.
+	std::deque<AudioPacket> pendingAudio;
 	std::atomic<bool> forceKeyFrame{true};
 
 	struct ClientThread
@@ -875,7 +884,6 @@ struct RemoteGamepadServer::Impl
 
 	void HandleStream(const std::shared_ptr<Tcp::socket>& socket, const std::string& remoteIp, const std::string& path)
 	{
-		(void)remoteIp;
 		boost::system::error_code ec;
 
 		const std::string suppliedToken = QueryValue(path, "token");
@@ -899,6 +907,7 @@ struct RemoteGamepadServer::Impl
 		{
 			std::lock_guard lock(frameMutex);
 			lastVideoCaptureRequest = {};
+			pendingAudio.clear();
 		}
 		{
 			boost::system::error_code optionEc;
@@ -906,6 +915,9 @@ struct RemoteGamepadServer::Impl
 			socket->set_option(asio::socket_base::send_buffer_size(1024 * 1024), optionEc);
 		}
 		streaming.store(true);
+		cemuLog_log(LogType::Force,
+			"Remote GamePad: video stream opened from {} (device {}, generation {})",
+			remoteIp, deviceId, myGeneration);
 
 		const std::string headers = fmt::format(
 			"HTTP/1.1 200 OK\r\n"
@@ -914,7 +926,8 @@ struct RemoteGamepadServer::Impl
 			"Pragma: no-cache\r\n"
 			"X-Cemu-Return-Code: {}\r\n"
 			"X-Cemu-Status: connected\r\n"
-			"Connection: close\r\n"
+			"X-Cemu-Video-Mode: optional\r\n"
+			"Connection: keep-alive\r\n"
 			"\r\n",
 			ApiCode(ApiReturnCode::Connected));
 		asio::write(*socket, asio::buffer(headers), ec);
@@ -924,20 +937,38 @@ struct RemoteGamepadServer::Impl
 			std::lock_guard lock(frameMutex);
 			lastFrameSerial = latestH264Serial;
 		}
+		bool waitingForFirstFrame = true;
+		bool sentFirstFrame = false;
 		while (!ec && !stopping.load() && streamGeneration.load() == myGeneration)
 		{
 			std::vector<std::uint8_t> accessUnit;
+			std::vector<std::uint8_t> audioPcm;
+			std::uint32_t audioSampleRate = 48000;
+			std::uint8_t audioChannels = 2;
 			std::uint64_t serial = 0;
 			int width = 0;
 			int height = 0;
 			{
 				std::unique_lock lock(frameMutex);
 				frameCv.wait_for(lock, kStreamHeartbeatInterval, [this, lastFrameSerial, myGeneration]() {
-					return stopping.load() || streamGeneration.load() != myGeneration || latestH264Serial > lastFrameSerial;
+					return stopping.load() || streamGeneration.load() != myGeneration ||
+						latestH264Serial > lastFrameSerial || !pendingAudio.empty();
 				});
 				if (stopping.load() || streamGeneration.load() != myGeneration)
 					break;
-				if (latestH264Serial > lastFrameSerial)
+				const bool videoReady = latestH264Serial > lastFrameSerial;
+				// Send video promptly when available, but drain queued audio before
+				// it can build up. One DRC audio packet represents only 12 ms.
+				const bool sendAudio = !pendingAudio.empty() && (!videoReady || pendingAudio.size() > 1);
+				if (sendAudio)
+				{
+					auto packet = std::move(pendingAudio.front());
+					pendingAudio.pop_front();
+					audioPcm = std::move(packet.pcm);
+					audioSampleRate = packet.sampleRate;
+					audioChannels = packet.channels;
+				}
+				else if (videoReady)
 				{
 					accessUnit = latestH264;
 					width = latestH264Width;
@@ -946,11 +977,39 @@ struct RemoteGamepadServer::Impl
 				}
 			}
 
+			if (!audioPcm.empty())
+			{
+				const std::string partHeader = fmt::format(
+					"--cemu-frame\r\n"
+					"Content-Type: audio/pcm\r\n"
+					"Content-Length: {}\r\n"
+					"X-Cemu-Audio-Sample-Rate: {}\r\n"
+					"X-Cemu-Audio-Channels: {}\r\n"
+					"X-Cemu-Audio-Format: s16le\r\n"
+					"\r\n",
+					audioPcm.size(), audioSampleRate, static_cast<unsigned int>(audioChannels));
+				std::vector<std::uint8_t> wireAudio;
+				wireAudio.reserve(partHeader.size() + audioPcm.size() + 2);
+				wireAudio.insert(wireAudio.end(), partHeader.begin(), partHeader.end());
+				wireAudio.insert(wireAudio.end(), audioPcm.begin(), audioPcm.end());
+				wireAudio.push_back('\r');
+				wireAudio.push_back('\n');
+				asio::write(*socket, asio::buffer(wireAudio), ec);
+				continue;
+			}
+
 			if (accessUnit.empty())
 			{
-				// No new DRC frame yet. Writing a tiny non-image part keeps the
-				// client alive and, more importantly, detects a dead peer so the
-				// stream slot is released even when the game produces no frames.
+				// A title may intentionally never render a DRC image. Keep the
+				// transport alive and distinguish that valid idle state from a
+				// broken TCP connection; input remains connected independently.
+				if (waitingForFirstFrame)
+				{
+					waitingForFirstFrame = false;
+					cemuLog_log(LogType::Force,
+						"Remote GamePad: video stream is active but no DRC frame has been produced yet ({}); sending heartbeats",
+						remoteIp);
+				}
 				asio::write(*socket, asio::buffer(kStreamHeartbeat.data(), kStreamHeartbeat.size()), ec);
 				continue;
 			}
@@ -972,13 +1031,32 @@ struct RemoteGamepadServer::Impl
 			wireFrame.push_back('\n');
 			asio::write(*socket, asio::buffer(wireFrame), ec);
 			lastFrameSerial = serial;
+			if (!sentFirstFrame && !ec)
+			{
+				sentFirstFrame = true;
+				cemuLog_log(LogType::Force,
+					"Remote GamePad: first DRC video frame {} delivered to {} ({}x{})",
+					serial, remoteIp, width, height);
+			}
 		}
 
 		// Never clear the flag if a newer client already owns the stream. The
 		// active device slot itself is released by the activity timeout, because
 		// input may briefly continue even after a video stream is restarted.
-		if (streamGeneration.load() == myGeneration)
+		const bool superseded = streamGeneration.load() != myGeneration;
+		if (!superseded)
+		{
 			streaming.store(false);
+			std::lock_guard lock(frameMutex);
+			pendingAudio.clear();
+		}
+
+		if (ec)
+			cemuLog_log(LogType::Force, "Remote GamePad: video stream to {} closed: {}", remoteIp, ec.message());
+		else if (superseded)
+			cemuLog_log(LogType::Force, "Remote GamePad: video stream to {} replaced by a newer connection", remoteIp);
+		else if (stopping.load())
+			cemuLog_log(LogType::Force, "Remote GamePad: video stream to {} stopped with the server", remoteIp);
 
 		boost::system::error_code ignored;
 		socket->shutdown(Tcp::socket::shutdown_both, ignored);
@@ -1740,6 +1818,54 @@ void RemoteGamepadServer::SubmitVideoFrameRGBA(std::vector<std::uint8_t> rgba, i
 	impl.pendingFrameIsRgba = true;
 	++impl.pendingSerial;
 	impl.frameCv.notify_all();
+}
+
+bool RemoteGamepadServer::IsAudioRouteActive() const
+{
+	std::shared_ptr<Impl> impl;
+	{ std::lock_guard lock(m_implMutex); impl = m_impl; }
+	return impl && impl->running.load() && impl->streaming.load() && impl->IsConnected();
+}
+
+bool RemoteGamepadServer::SubmitAudioSamples(const std::int16_t* samples, std::size_t sampleCount,
+	std::uint32_t sampleRate, std::uint8_t channels)
+{
+	if (!samples || sampleCount == 0 || sampleRate != 48000 || channels != 2 ||
+		sampleCount % channels != 0 || sampleCount > 4096)
+		return false;
+
+	std::shared_ptr<Impl> impl;
+	{ std::lock_guard lock(m_implMutex); impl = m_impl; }
+	if (!impl || !impl->running.load() || !impl->streaming.load() || !impl->IsConnected())
+	{
+		if (impl)
+		{
+			std::lock_guard lock(impl->frameMutex);
+			impl->pendingAudio.clear();
+		}
+		return false;
+	}
+
+	Impl::AudioPacket packet;
+	packet.sampleRate = sampleRate;
+	packet.channels = channels;
+	packet.pcm.resize(sampleCount * sizeof(std::int16_t));
+	for (std::size_t i = 0; i < sampleCount; ++i)
+	{
+		const auto value = static_cast<std::uint16_t>(samples[i]);
+		packet.pcm[i * 2] = static_cast<std::uint8_t>(value & 0xff);
+		packet.pcm[i * 2 + 1] = static_cast<std::uint8_t>((value >> 8) & 0xff);
+	}
+
+	{
+		std::lock_guard lock(impl->frameMutex);
+		constexpr std::size_t kMaxQueuedAudioPackets = 8; // 96 ms at 48 kHz / 12 ms blocks
+		while (impl->pendingAudio.size() >= kMaxQueuedAudioPackets)
+			impl->pendingAudio.pop_front();
+		impl->pendingAudio.emplace_back(std::move(packet));
+	}
+	impl->frameCv.notify_all();
+	return true;
 }
 
 bool RemoteGamepadServer::GetCameraFrame(std::shared_ptr<const std::vector<std::uint8_t>>& rgb,

@@ -3,6 +3,10 @@
 #include "audio/IAudioAPI.h"
 #include "config/CemuConfig.h"
 #include "Common/CafeStaticVar.h"
+#include "util/RemoteGamepad/RemoteGamepadServer.h"
+
+#include <algorithm>
+#include <cmath>
 
 namespace snd_core
 {
@@ -159,6 +163,9 @@ namespace snd_core
 	sint16* __AXDRCDMABuffers[3] = { __buf_AXDRCDMABuffers_0, __buf_AXDRCDMABuffers_1, __buf_AXDRCDMABuffers_2 };
 
 	sint16 tempDRCChannelData[AX_SAMPLES_MAX * 6 * AX_FRAMES_PER_GROUP] = {};
+	// Remote GamePad audio is always stereo 48 kHz, independent of the
+	// configured local backend's channel layout.
+	sint16 tempRemoteDRCStereo[AX_SAMPLES_PER_3MS_48KHZ * 2 * AX_FRAMES_PER_GROUP] = {};
 	sint32 tempDRCAudioBlockCounter = 0;
 
 	void AIInitDMA(sint16* sampleData, sint32 size)
@@ -311,14 +318,38 @@ namespace snd_core
 		const uint32 channels = g_padAudio ? g_padAudio->GetChannels() : AX_DRC_CHANNEL_COUNT;
 		sint16* outputChannel = tempDRCChannelData + AX_SAMPLES_PER_3MS_48KHZ * tempDRCAudioBlockCounter * channels;
 		for (sint32 i = 0; i < sampleCount; ++i)
-		{
 			outputChannel[i] = _swapEndianS16(sampleData[i]);
+
+		// The DRC DMA data is stereo or 6-channel. In 6-channel mode the
+		// first pair is the GamePad's left/right speaker output; the other
+		// channels are currently silent in Cemu's DRC mixer.
+		const sint32 sourceChannels = sampleCount / AX_SAMPLES_PER_3MS_48KHZ;
+		if ((sourceChannels == 2 || sourceChannels == 6) &&
+			sampleCount % AX_SAMPLES_PER_3MS_48KHZ == 0)
+		{
+			const sint32 frames = sampleCount / sourceChannels;
+			if (frames == AX_SAMPLES_PER_3MS_48KHZ)
+			{
+				const float volume = std::clamp(g_padVolume.load(std::memory_order_relaxed), 0, 100) / 100.0f;
+				for (sint32 i = 0; i < frames; ++i)
+				{
+					const auto left = _swapEndianS16(sampleData[i * sourceChannels]);
+					const auto right = _swapEndianS16(sampleData[i * sourceChannels + 1]);
+					const auto dst = (tempDRCAudioBlockCounter * frames + i) * 2;
+					tempRemoteDRCStereo[dst] = static_cast<sint16>(std::clamp(std::lround(left * volume), -32768l, 32767l));
+					tempRemoteDRCStereo[dst + 1] = static_cast<sint16>(std::clamp(std::lround(right * volume), -32768l, 32767l));
+				}
+			}
 		}
 
 		tempDRCAudioBlockCounter++;
 		if (tempDRCAudioBlockCounter == AX_FRAMES_PER_GROUP)
 		{
-			if (g_padAudio)
+			const bool routedRemotely = RemoteGamepadServer::Get().SubmitAudioSamples(
+				tempRemoteDRCStereo,
+				AX_SAMPLES_PER_3MS_48KHZ * 2 * AX_FRAMES_PER_GROUP,
+				48000, 2);
+			if (!routedRemotely && g_padAudio)
 				g_padAudio->FeedBlock(tempDRCChannelData);
 
 			tempDRCAudioBlockCounter = 0;
@@ -488,7 +519,8 @@ namespace snd_core
 		{
 			const std::shared_lock lock(g_audioMutex, std::try_to_lock);
 			if (lock)
-				additional_blocks_required = (g_tvAudio && g_tvAudio->NeedAdditionalBlocks()) || (g_padAudio && g_padAudio->NeedAdditionalBlocks());
+				additional_blocks_required = (g_tvAudio && g_tvAudio->NeedAdditionalBlocks()) ||
+					(g_padAudio && !RemoteGamepadServer::Get().IsAudioRouteActive() && g_padAudio->NeedAdditionalBlocks());
 		}
 
 		const auto wait_duration = additional_blocks_required ? kWaitDurationFast : kWaitDuration;

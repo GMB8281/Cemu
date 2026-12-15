@@ -36,6 +36,7 @@
 #include "Cafe/HW/Latte/Core/LatteTiming.h" // vsync control
 
 #include <utility>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <glslang/Public/ShaderLang.h>
@@ -1140,6 +1141,15 @@ void VulkanRenderer::HandleRemoteVideoCapture(LatteTextureViewVk* texViewVk, Lat
 	constexpr VkDeviceSize remoteBytes = static_cast<VkDeviceSize>(remoteWidth) * remoteHeight * 4;
 	const VkFormat remoteCaptureFormat = LatteGPUState.drcBufferUsesSRGB
 		? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
+	// Keep a single breadcrumb for crash reports: it tells us whether the
+	// Vulkan DRC readback path was entered after a remote stream connected.
+	static std::atomic<bool> firstRemoteCaptureLogged{ false };
+	if (!firstRemoteCaptureLogged.exchange(true, std::memory_order_relaxed))
+	{
+		cemuLog_log(LogType::Force,
+			"Remote GamePad: Vulkan DRC capture entered (source {}x{}, format {}, target {}x{})",
+			sourceWidth, sourceHeight, static_cast<int>(baseImageTex->GetFormat()), remoteWidth, remoteHeight);
+	}
 	// When the DRC surface is already RGBA8 at native resolution, copy it
 	// straight to the staging buffer. Blitting through an intermediate image
 	// would add a GPU pass with no resize or format conversion to perform.

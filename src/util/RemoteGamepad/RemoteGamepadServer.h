@@ -99,6 +99,12 @@ public:
 	bool GetInputState(RemoteGamepadInputState& state) const;
 	void SubmitVideoFrame(std::vector<std::uint8_t> rgb, int width, int height);
 	void SubmitVideoFrameRGBA(std::vector<std::uint8_t> rgba, int width, int height);
+	// Queue interleaved signed 16-bit PCM for the active GamePad stream.
+	// Returns false when no remote GamePad/stream is ready so the caller can
+	// continue playing through Cemu's configured local GamePad audio device.
+	bool SubmitAudioSamples(const std::int16_t* samples, std::size_t sampleCount,
+		std::uint32_t sampleRate, std::uint8_t channels);
+	bool IsAudioRouteActive() const;
 	bool GetCameraFrame(std::shared_ptr<const std::vector<std::uint8_t>>& rgb,
 		int& width, int& height, std::uint64_t& generation) const;
 	bool PopMicrophoneSamples(std::vector<std::int16_t>& samples, std::size_t maximumSamples);

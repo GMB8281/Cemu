@@ -517,6 +517,7 @@ struct RemoteGamepadServer::Impl
 
 	mutable std::mutex sessionMutex;
 	std::string pin;
+	std::string serverId;
 	std::uint16_t httpPort = 0;
 	std::uint16_t udpPort = 0;
 	struct PairedDevice
@@ -809,8 +810,8 @@ struct RemoteGamepadServer::Impl
 					changedDeviceName = true;
 				}
 				response = fmt::format(
-					"{{\"return_code\":{},\"status\":\"paired\",\"message\":\"GamePad paired successfully\",\"protocol\":\"cemu-remote-gamepad-v1\",\"token\":\"{}\",\"udp_port\":{},\"video_path\":\"/stream\",\"camera_path\":\"/camera-rgb\",\"audio_packet_magic\":\"CMIC\",\"video_format\":\"H264\",\"video_codec\":\"avc1\"}}",
-					ApiCode(ApiReturnCode::Paired), existing->token, udpPort);
+					"{{\"return_code\":{},\"status\":\"paired\",\"message\":\"GamePad paired successfully\",\"protocol\":\"cemu-remote-gamepad-v1\",\"server_id\":\"{}\",\"token\":\"{}\",\"udp_port\":{},\"video_path\":\"/stream\",\"camera_path\":\"/camera-rgb\",\"audio_packet_magic\":\"CMIC\",\"video_format\":\"H264\",\"video_codec\":\"avc1\"}}",
+					ApiCode(ApiReturnCode::Paired), serverId, existing->token, udpPort);
 			}
 		}
 
@@ -854,8 +855,8 @@ struct RemoteGamepadServer::Impl
 						changedDeviceName = true;
 					}
 					response = fmt::format(
-						"{{\"return_code\":{},\"status\":\"paired\",\"message\":\"GamePad pairing restored\",\"protocol\":\"cemu-remote-gamepad-v1\",\"token\":\"{}\",\"udp_port\":{},\"video_path\":\"/stream\",\"camera_path\":\"/camera-rgb\",\"audio_packet_magic\":\"CMIC\",\"video_format\":\"H264\",\"video_codec\":\"avc1\"}}",
-						ApiCode(ApiReturnCode::Paired), device.token, udpPort);
+						"{{\"return_code\":{},\"status\":\"paired\",\"message\":\"GamePad pairing restored\",\"protocol\":\"cemu-remote-gamepad-v1\",\"server_id\":\"{}\",\"token\":\"{}\",\"udp_port\":{},\"video_path\":\"/stream\",\"camera_path\":\"/camera-rgb\",\"audio_packet_magic\":\"CMIC\",\"video_format\":\"H264\",\"video_codec\":\"avc1\"}}",
+						ApiCode(ApiReturnCode::Paired), serverId, device.token, udpPort);
 					break;
 				}
 			}
@@ -1432,6 +1433,29 @@ bool RemoteGamepadServer::Start(PairingInfo& info, std::string& error)
 	impl.pin = MakePairingPin();
 	{
 		auto configLock = GetConfigHandle().Lock();
+		impl.serverId = GetConfig().remote_gamepad_server_id.GetValue();
+		const bool validServerId = impl.serverId.size() == 32 &&
+			std::all_of(impl.serverId.begin(), impl.serverId.end(), [](unsigned char c) {
+				return std::isxdigit(c) != 0;
+			});
+		if (!validServerId)
+		{
+			impl.serverId = MakeRandomHex(16);
+			GetConfig().remote_gamepad_server_id = impl.serverId;
+			if (!GetConfigHandle().Save())
+			{
+				// Do not leave a generated-but-unsaved value in memory: a later Start()
+				// must retry persistence rather than reusing a transient identity.
+				GetConfig().remote_gamepad_server_id = std::string{};
+				error = "Unable to persist the Remote GamePad server identity in the Cemu configuration";
+				boost::system::error_code ignored;
+				impl.acceptor.close(ignored);
+				impl.udpSocket.close(ignored);
+				impl.udpSendSocket.close(ignored);
+				m_impl.reset();
+				return false;
+			}
+		}
 		for (const auto& device : GetConfig().remote_gamepad_devices)
 		{
 			if (!device.device_id.empty() && device.token.size() == 32)

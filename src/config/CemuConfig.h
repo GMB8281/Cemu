@@ -520,6 +520,8 @@ struct CemuConfig
 	}dsu_client{};
 	std::vector<RemoteGamepadDevice> remote_gamepad_devices;
 	ConfigValue<bool> remote_gamepad_fallback{ true };
+	// Stable per-install identity exposed to Remote GamePad clients.
+	ConfigValue<std::string> remote_gamepad_server_id{};
 
 	// debug
 	ConfigValueBounds<CrashDump> crash_dump{ CrashDump::Disabled };

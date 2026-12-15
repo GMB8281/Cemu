@@ -284,6 +284,7 @@ XMLConfigParser CemuConfig::Load(XMLConfigParser& parser)
 	dsu_client.host = dsuc.get_attribute("host", dsu_client.host);
 	dsu_client.port = dsuc.get_attribute("port", dsu_client.port);
 	remote_gamepad_fallback = input.get("RemoteGamePadFallback", remote_gamepad_fallback);
+	remote_gamepad_server_id = input.get("RemoteGamePadServerId", remote_gamepad_server_id.GetInitValue());
 	remote_gamepad_devices.clear();
 	auto remoteGamepad = input.get("RemoteGamePad");
 	for (auto element = remoteGamepad.get("Device"); element.valid(); element = remoteGamepad.get("Device", element))
@@ -462,6 +463,7 @@ XMLConfigParser CemuConfig::Save(XMLConfigParser& parser)
 	dsuc.set_attribute("host", dsu_client.host);
 	dsuc.set_attribute("port", dsu_client.port);
 	input.set("RemoteGamePadFallback", remote_gamepad_fallback.GetValue());
+	input.set("RemoteGamePadServerId", remote_gamepad_server_id.GetValue());
 	auto remoteGamepad = input.set("RemoteGamePad");
 	for (const auto& device : remote_gamepad_devices)
 	{

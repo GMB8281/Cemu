@@ -38,6 +38,7 @@ Uma resposta válida é `200 OK` com JSON semelhante a:
   "status": "paired",
   "message": "GamePad paired successfully",
   "protocol": "cemu-remote-gamepad-v1",
+  "server_id": "<32 caracteres hexadecimais>",
   "token": "<32 caracteres hexadecimais>",
   "udp_port": 26761,
   "video_path": "/stream",
@@ -49,6 +50,8 @@ Uma resposta válida é `200 OK` com JSON semelhante a:
 ```
 
 O parâmetro `name` deve conter o nome/modelo do dispositivo em UTF-8 codificado como componente de URL (percent-encoding). O Cemu exibe esse nome em **Options → Manage paired GamePads**. O endpoint `/resume` também aceita `name` e atualiza o nome salvo sem exigir um novo pareamento. Se o nome estiver ausente, o Cemu usa `Android GamePad`.
+
+O campo `server_id` identifica de forma persistente esta instalação do Cemu. Ele é um identificador aleatório de 128 bits, criado uma vez e salvo na configuração do emulador; permanece igual entre reinicializações e mudanças de IP/porta. O app deve usá-lo para impedir cadastros duplicados do mesmo PC. O mesmo valor é incluído nas respostas bem-sucedidas de `/pair` e `/resume`.
 
 O token tem 128 bits aleatórios, codificados em 32 caracteres hexadecimais. Guarde-o de forma persistente junto ao `device_id` e envie-o em todos os pedidos autenticados e pacotes UDP. Para reconectar sem pedir o PIN novamente, use `GET /resume?device_id=<DEVICE_ID>&token=<TOKEN>&name=<DEVICE_MODEL>`. O endpoint `/resume` devolve o mesmo JSON de sessão do pareamento. Um novo `device_id` exige o PIN; o mesmo ID recebe o token que já estava salvo no Cemu.
 
